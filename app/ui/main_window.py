@@ -14,7 +14,7 @@ from PIL import Image, ImageTk
 
 from app.services.background import BackgroundRunner
 from app.services.image_loader import fit_size, load_image
-from app.services.search import describe_error, validate_search_url
+from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState
 from app.storage.settings import Settings
 from scraper import SurDeep_imgthread
@@ -158,7 +158,7 @@ class MainWindow:
             return
         self.search_button.state(["!disabled"])
         self.status_var.set("画像URLの収集に失敗しました")
-        logger.warning("search failed: %s: %s", type(exc).__name__, exc, exc_info=exc)
+        log_failure("search", exc)
         messagebox.showerror("収集エラー", describe_error(exc))
 
     # --- 表示 ---
