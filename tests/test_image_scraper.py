@@ -1,7 +1,9 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import logging
 
-from lxml import html
+from lxml import etree, html
 import pytest
+import requests
 
 from scraper import image_scraper
 
@@ -194,3 +196,91 @@ def test_img_webs_srclist_skips_blank_src(monkeypatch: pytest.MonkeyPatch) -> No
     result = image_scraper.img_webS_srcList([PAGE_URL])
     assert not PAGE_URLS & set(result)
     assert result == ["https://example.com/dir/ok.jpg", "https://example.com/dir/in_p.png"]
+
+
+# --- 取得失敗(#15) ---
+
+
+def _fetch_with_failures(
+    pages: dict[str, str], failures: Mapping[str, Exception]
+) -> Callable[[str], html.HtmlElement]:
+    def fake_fetch(url: str) -> html.HtmlElement:
+        if url in failures:
+            raise failures[url]
+        return html.fromstring(pages[url])
+
+    return fake_fetch
+
+
+def _http_error(status: int) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(response=response)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _http_error(404),
+        _http_error(503),
+        requests.Timeout("timeout"),
+        requests.ConnectionError("down"),
+        etree.ParserError("Document is empty"),
+    ],
+    ids=["404", "503", "timeout", "connection", "empty-body"],
+)
+def test_img_webs_srclist_skips_failed_url_and_keeps_others(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    pages = {
+        "https://a.example.com/": '<html><body><img src="1.jpg"></body></html>',
+        "https://c.example.com/": '<html><body><img src="3.jpg"></body></html>',
+    }
+    failing = "https://b.example.com/"
+    monkeypatch.setattr(image_scraper, "fetch_tree", _fetch_with_failures(pages, {failing: error}))
+    sleeps: list[float] = []
+    monkeypatch.setattr(image_scraper.time, "sleep", sleeps.append)
+
+    with caplog.at_level(logging.WARNING, logger="scraper.image_scraper"):
+        result = image_scraper.img_webS_srcList(["https://a.example.com/", failing, "https://c.example.com/"])
+
+    assert result == ["https://a.example.com/1.jpg", "https://c.example.com/3.jpg"]
+    assert any(failing in record.getMessage() for record in caplog.records)  # 失敗した URL がログに残る
+    assert len(sleeps) == 3
+
+
+def test_img_webs_srclist_keeps_results_collected_before_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """失敗が先頭でも末尾でも、それ以外の結果は失われない。"""
+    pages = {"https://a.example.com/": '<html><body><img src="1.jpg"></body></html>'}
+    failing = "https://z.example.com/"
+    monkeypatch.setattr(image_scraper, "fetch_tree", _fetch_with_failures(pages, {failing: requests.Timeout()}))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert image_scraper.img_webS_srcList([failing, "https://a.example.com/", failing]) == [
+        "https://a.example.com/1.jpg"
+    ]
+
+
+def test_img_webs_srclist_raises_first_error_when_all_urls_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _http_error(404), requests.Timeout("timeout")
+    failures = {"https://a.example.com/": first, "https://b.example.com/": second}
+    monkeypatch.setattr(image_scraper, "fetch_tree", _fetch_with_failures({}, failures))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    with pytest.raises(requests.HTTPError) as excinfo:
+        image_scraper.img_webS_srcList(list(failures))
+    assert excinfo.value is first
+
+
+def test_img_webs_srclist_with_no_urls_returns_empty_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", _fetch_with_failures({}, {}))
+    assert image_scraper.img_webS_srcList([]) == []
+
+
+def test_img_webs_srclist_returns_empty_list_when_page_has_no_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """取得できて画像が0件の場合は、失敗ではなく空リストを返す。"""
+    pages = {"https://a.example.com/": "<html><body><p>none</p></body></html>"}
+    monkeypatch.setattr(image_scraper, "fetch_tree", _fetch_with_failures(pages, {}))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert image_scraper.img_webS_srcList(["https://a.example.com/"]) == []

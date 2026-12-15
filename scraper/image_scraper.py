@@ -8,7 +8,8 @@ import logging
 import threading
 import time
 
-from lxml import html
+from lxml import etree, html
+import requests
 
 from scraper.http_client import fetch_tree, is_allowed_by_robots
 from scraper.url_resolve import is_image_url, resolve_img_url
@@ -16,6 +17,9 @@ from scraper.url_resolve import is_image_url, resolve_img_url
 logger = logging.getLogger(__name__)
 
 PAGE_INTERVAL_SEC = 1  # 複数ページの連続取得時の待機秒数
+
+# ページ取得の失敗として扱う例外。ParserError は、本文が空のときに lxml が送出する
+_FETCH_ERRORS = (requests.RequestException, etree.ParserError)
 
 
 def _tree_of(url: str, tree: html.HtmlElement | None = None) -> html.HtmlElement:
@@ -46,21 +50,33 @@ def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[
 
 
 def img_webS_srcList(urls: list[str]) -> list[str]:
-    """複数URLに対する `//img/@src` と `a/img/@src` を統合して返す。ページ間は待機する。"""
+    """複数URLに対する `//img/@src` と `a/img/@src` を統合して返す。ページ間は待機する。
+
+    取得に失敗した URL は、ログに残して飛ばす。
+    ただし、すべての URL が失敗した場合は、最初のエラーを送出する(0件との区別のため)。
+    """
     img_tags: list[str] = []
+    errors: list[Exception] = []
     for url in urls:
-        tree = fetch_tree(url)
         try:
-            img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
-        except Exception:
-            logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
-        try:
-            img_tags.extend(_resolve_all(url, tree.xpath("a/img/@src")))
-        except Exception:
-            logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
+            tree = fetch_tree(url)
+        except _FETCH_ERRORS as exc:
+            logger.warning("img_webS_srcList: skipped %s (%s: %s)", url, type(exc).__name__, exc)
+            errors.append(exc)
+        else:
+            try:
+                img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
+            except Exception:
+                logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
+            try:
+                img_tags.extend(_resolve_all(url, tree.xpath("a/img/@src")))
+            except Exception:
+                logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
 
         time.sleep(PAGE_INTERVAL_SEC)  # ページ間の待機(複数ページの連続取得用)
 
+    if urls and len(errors) == len(urls):
+        raise errors[0]
     return _dedupe(img_tags)
 
 
