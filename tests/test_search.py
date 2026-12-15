@@ -8,6 +8,7 @@ from app.services.search import describe_error, log_failure, validate_search_url
 from scraper.http_client import (
     DisallowedByRobotsError,
     EmptyResponseError,
+    NotAnImageError,
     ResponseTooLargeError,
     UnexpectedContentTypeError,
 )
@@ -101,6 +102,7 @@ def test_describe_error_other_includes_type_and_message() -> None:
         (UnexpectedContentTypeError("HTMLではない応答です(Content-Type: image/png)"), "image/png"),
         (EmptyResponseError("応答の本文が空です"), "応答の本文が空です。"),
         (DisallowedByRobotsError("robots.txt により取得が許可されていません"), "robots.txt"),
+        (NotAnImageError("画像ではない応答です(Content-Type: text/html)"), "画像ではない応答です"),
     ],
 )
 def test_describe_error_fetch_errors_show_their_message(error: Exception, expected: str) -> None:

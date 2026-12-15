@@ -5,6 +5,7 @@ import pytest
 
 from app.services import image_loader
 from app.services.image_loader import fit_size, load_image
+from scraper.http_client import NotAnImageError
 
 
 @pytest.mark.parametrize(
@@ -66,3 +67,18 @@ def test_load_image_raises_on_undecodable_data(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(image_loader, "fetch_bytes", lambda url, referer=None: b"<html>not an image</html>")
     with pytest.raises(UnidentifiedImageError):
         load_image("https://example.com/a.png")
+
+
+def test_load_image_reports_an_html_page_as_not_an_image_not_as_a_decode_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """URL が .jpg で終わる HTML のページ(Wikimedia の画像の詳細ページなど)は、「画像ではない応答」として報告される。
+
+    Pillow の UnidentifiedImageError(原因が分かりにくい)ではなく、通信層の NotAnImageError になる。通信層を通して確認する。
+    """
+    from conftest import FakeResponse
+    from scraper import http_client
+
+    page = FakeResponse(content=b"<html>File page</html>", headers={"Content-Type": "text/html; charset=UTF-8"})
+    monkeypatch.setattr(http_client, "_get", lambda url, headers=None: page)
+    with pytest.raises(NotAnImageError):
+        load_image("https://commons.example.org/wiki/File:Example.jpg", "https://commons.example.org/wiki/Category:X")
+    assert page.closed

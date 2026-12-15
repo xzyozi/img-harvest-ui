@@ -60,6 +60,10 @@ class DisallowedByRobotsError(FetchError):
     """robots.txt により取得が許可されていない。"""
 
 
+class NotAnImageError(FetchError):
+    """画像を期待したが、画像ではない応答(HTML のページなど)だった。"""
+
+
 _config = HttpConfig()
 _config_lock = threading.Lock()
 _local = threading.local()
@@ -138,6 +142,26 @@ def _check_html_content_type(response: requests.Response) -> None:
         raise UnexpectedContentTypeError(f"HTMLではない応答です(Content-Type: {content_type})")
 
 
+# 画像として取得したとき、「画像ではない」と分かる Content-Type。
+# 許可する種類の一覧(image/* など)ではなく、拒否する種類の一覧にしている。
+# Content-Type を誤って付けるサーバー(application/binary など)の正しい画像まで拒否しないため。
+_NOT_IMAGE_PREFIXES = ("text/", "video/", "audio/")
+_NOT_IMAGE_TYPES = frozenset(
+    {"application/json", "application/xml", "application/xhtml+xml", "application/pdf", "application/zip"}
+)
+
+
+def _check_image_content_type(response: requests.Response) -> None:
+    """画像を期待した応答が、HTML や文書など、明らかに画像でないとき NotAnImageError を送出する。
+
+    本文を読む前に確認する。HTML のページなどを、サイズ上限まで読み込まずに済む。
+    image/*(image/svg+xml を含む)、application/octet-stream、未指定は、画像として扱う(判定は Pillow に任せる)。
+    """
+    content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if content_type.startswith(_NOT_IMAGE_PREFIXES) or content_type in _NOT_IMAGE_TYPES:
+        raise NotAnImageError(f"画像ではない応答です(Content-Type: {content_type})")
+
+
 def fetch_tree(url: str) -> html.HtmlElement:
     """url を取得し、lxml の要素ツリーを返す。
 
@@ -184,6 +208,7 @@ def fetch_bytes(url: str, referer: str | None = None) -> bytes:
     response = _get(url, headers)
     try:
         response.raise_for_status()
+        _check_image_content_type(response)
         body = _read_body(response, config.max_image_bytes)
     finally:
         response.close()

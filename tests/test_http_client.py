@@ -10,6 +10,7 @@ from scraper import http_client
 from scraper.http_client import (
     EmptyResponseError,
     HttpConfig,
+    NotAnImageError,
     ResponseTooLargeError,
     UnexpectedContentTypeError,
 )
@@ -128,15 +129,20 @@ def test_fetch_bytes_returns_body(monkeypatch: pytest.MonkeyPatch) -> None:
     assert response.closed
 
 
+def _image(content: bytes = b"x") -> FakeResponse:
+    """画像の応答(Content-Type: image/png)。FakeResponse の既定は HTML なので、画像取得のテストではこちらを使う。"""
+    return FakeResponse(content=content, headers={"Content-Type": "image/png"})
+
+
 def test_fetch_bytes_sends_referer_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _serve(monkeypatch, FakeResponse(content=b"x"))
+    calls = _serve(monkeypatch, _image())
     http_client.fetch_bytes("https://cdn.example.net/a.png", referer="https://example.com/gallery/")
     assert calls == [("https://cdn.example.net/a.png", {"Referer": "https://example.com/gallery/"})]
 
 
 def test_fetch_bytes_omits_referer_when_disabled_in_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     http_client.configure(HttpConfig(send_referer=False))
-    calls = _serve(monkeypatch, FakeResponse(content=b"x"))
+    calls = _serve(monkeypatch, _image())
     http_client.fetch_bytes("https://cdn.example.net/a.png", referer="https://example.com/gallery/")
     assert calls == [("https://cdn.example.net/a.png", None)]
 
@@ -149,14 +155,93 @@ def test_fetch_bytes_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_fetch_bytes_enforces_image_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     http_client.configure(HttpConfig(max_image_bytes=10))
-    _serve(monkeypatch, FakeResponse(content=b"x" * 11))
+    _serve(monkeypatch, _image(b"x" * 11))
     with pytest.raises(ResponseTooLargeError):
         http_client.fetch_bytes("https://example.com/big.png")
 
 
-def test_fetch_bytes_does_not_apply_html_content_type_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, FakeResponse(content=b"\x89PNG", headers={"Content-Type": "application/octet-stream"}))
+# --- 画像ではない応答(#42) ---
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "text/html",
+        "text/html; charset=utf-8",
+        "TEXT/HTML",  # 大文字
+        "text/plain",
+        "application/json",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/pdf",
+        "application/zip",
+        "video/mp4",
+        "audio/mpeg",
+    ],
+)
+def test_fetch_bytes_rejects_responses_that_are_clearly_not_images(
+    monkeypatch: pytest.MonkeyPatch, content_type: str
+) -> None:
+    response = FakeResponse(content=b"<html>not an image</html>", headers={"Content-Type": content_type})
+    _serve(monkeypatch, response)
+    with pytest.raises(NotAnImageError, match="画像ではない応答です"):
+        http_client.fetch_bytes("https://example.com/File:Example.jpg")
+    assert response.closed
+
+
+def test_not_an_image_error_names_the_content_type_without_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve(monkeypatch, FakeResponse(content=b"x", headers={"Content-Type": "text/html; charset=UTF-8"}))
+    with pytest.raises(NotAnImageError) as excinfo:
+        http_client.fetch_bytes("https://example.com/a.jpg")
+    assert "text/html" in str(excinfo.value)
+    assert "charset" not in str(excinfo.value)
+
+
+def test_fetch_bytes_does_not_read_the_body_of_a_non_image_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HTML のページなどを、サイズ上限(既定 30MB)まで読み込まない。本文を1バイトも読まずに止める。"""
+    consumed: list[int] = []
+
+    def body() -> Iterator[bytes]:
+        for _ in range(1000):
+            consumed.append(1)
+            yield b"x" * 1024
+
+    _serve(monkeypatch, FakeResponse(chunks=body(), headers={"Content-Type": "text/html"}))
+    with pytest.raises(NotAnImageError):
+        http_client.fetch_bytes("https://example.com/File:Example.jpg")
+    assert consumed == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "image/png"},
+        {"Content-Type": "image/jpeg"},
+        {"Content-Type": "image/webp"},
+        {"Content-Type": "image/gif"},
+        {"Content-Type": "image/svg+xml"},  # xml で終わるが画像。SVG は別の方法(include_svg)で扱う
+        {"Content-Type": "IMAGE/PNG; charset=binary"},  # 大文字とパラメーター
+        {"Content-Type": "application/octet-stream"},  # 汎用のバイナリ。判定は Pillow に任せる
+        {"Content-Type": "binary/octet-stream"},
+        {"Content-Type": ""},  # 未指定
+    ],
+)
+def test_fetch_bytes_accepts_images_and_ambiguous_types(monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]) -> None:
+    _serve(monkeypatch, FakeResponse(content=b"\x89PNG", headers=headers))
     assert http_client.fetch_bytes("https://example.com/a.png") == b"\x89PNG"
+
+
+def test_fetch_bytes_accepts_a_mislabeled_image_instead_of_rejecting_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """拒否リストにした理由: Content-Type を誤って付けるサーバーの、正しい画像を拒否しない(判定は Pillow に任せる)。"""
+    _serve(monkeypatch, FakeResponse(content=b"\x89PNG", headers={"Content-Type": "application/binary"}))
+    assert http_client.fetch_bytes("https://example.com/a.png") == b"\x89PNG"
+
+
+def test_fetch_bytes_checks_status_before_content_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    """404 のエラーページ(HTML)は、「画像ではない」ではなく HTTP エラーとして報告する。"""
+    _serve(monkeypatch, FakeResponse(status_code=404, content=b"<html>not found</html>"))
+    with pytest.raises(requests.HTTPError):
+        http_client.fetch_bytes("https://example.com/missing.png")
 
 
 # --- 設定が通信に反映されること ---
@@ -230,7 +315,7 @@ def test_safe_url_drops_query_and_fragment() -> None:
 
 
 def test_debug_log_does_not_contain_query_string(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    _serve(monkeypatch, FakeResponse(content=b"x"))
+    _serve(monkeypatch, _image())
     with caplog.at_level(logging.DEBUG, logger="scraper.http_client"):
         http_client.fetch_bytes("https://example.com/a.png?token=SECRET")
     assert caplog.records
