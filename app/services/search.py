@@ -31,7 +31,7 @@ def describe_error(exc: Exception) -> str:
         # SSLError は ConnectionError の子クラスのため、先に判定する
         return (
             "証明書を検証できませんでした。社内ネットワークなどで通信が中継されている場合は、"
-            "設定 [http] ca_bundle に、その証明書(PEM 形式)のファイルを指定してください。"
+            "環境変数 REQUESTS_CA_BUNDLE に、必要な証明書(PEM 形式)のファイルを指定してください。"
         )
     if isinstance(exc, requests.ConnectionError):
         return "サーバーに接続できませんでした。"

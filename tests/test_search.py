@@ -64,7 +64,8 @@ def test_describe_error_ssl_certificate_error_explains_the_remedy() -> None:
     """SSLError は ConnectionError の子クラスだが、「接続できない」とは別の原因と対処を示す。"""
     message = describe_error(requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED"))
     assert "証明書" in message
-    assert "ca_bundle" in message
+    assert "REQUESTS_CA_BUNDLE" in message
+    assert "ca_bundle" not in message  # アプリの設定としては扱わない
     assert "接続できません" not in message
 
 

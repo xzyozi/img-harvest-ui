@@ -183,24 +183,28 @@ def test_get_applies_user_agent_timeout_and_streaming(monkeypatch: pytest.Monkey
             "headers": {"User-Agent": "my-agent/1.0", "Referer": "https://r.example/"},
             "timeout": (3, 7),
             "stream": True,
-            "verify": True,
         }
     ]
 
 
-def test_get_verifies_certificates_by_default_and_never_disables_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_verifies_certificates_and_never_disables_verification(monkeypatch: pytest.MonkeyPatch) -> None:
     session = _FakeSession()
     monkeypatch.setattr(http_client, "_session", lambda: session)
     REAL_GET("https://example.com/")
-    assert session.calls[0]["verify"] is True  # False にはならない
+    # verify を指定しない。requests の既定(検証する)に任せ、検証を無効にする経路を作らない
+    assert "verify" not in session.calls[0]
 
 
-def test_get_uses_the_configured_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
-    http_client.configure(HttpConfig(ca_bundle="corp-root.pem"))
-    session = _FakeSession()
-    monkeypatch.setattr(http_client, "_session", lambda: session)
-    REAL_GET("https://example.com/")
-    assert session.calls[0]["verify"] == "corp-root.pem"
+def test_requests_reads_REQUESTS_CA_BUNDLE_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """アプリは証明書の設定を持たず、requests が標準で読む環境変数に任せる。そのとおりに効くことを確認する(通信なし)。"""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "corp-roots.pem")
+    session = requests.Session()
+    settings = session.merge_environment_settings("https://example.com/", {}, True, None, None)
+    assert settings["verify"] == "corp-roots.pem"
+
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    assert session.merge_environment_settings("https://example.com/", {}, True, None, None)["verify"] is True
 
 
 def test_get_uses_default_user_agent_that_names_the_product() -> None:
