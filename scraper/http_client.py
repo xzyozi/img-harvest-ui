@@ -31,6 +31,13 @@ def fetch_tree(url: str, timeout: float = DEFAULT_TIMEOUT) -> html.HtmlElement:
     return html.fromstring(response.content)
 
 
+def fetch_bytes(url: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:
+    """url の本文をバイト列で返す(画像取得用)。4xx/5xx は HTTPError を送出する。"""
+    response = _session.get(url, timeout=timeout)
+    response.raise_for_status()
+    return response.content
+
+
 def is_allowed_by_robots(url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
     """robots.txt で url の取得が許可されているか。robots.txt を取得できない場合は許可とみなす。"""
     parts = urlparse(url)

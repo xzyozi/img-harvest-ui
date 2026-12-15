@@ -14,12 +14,13 @@ requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31.0",
     "lxml>=5.0.0",
+    "pillow>=10.0.0",
 ]
 
 # フラットレイアウトで docs/ や templates/ などが並ぶため、パッケージを明示する
 # (自動検出は "Multiple top-level packages" で失敗する)
-[tool.setuptools]
-packages = ["scraper"]
+[tool.setuptools.packages.find]
+include = ["scraper*", "app*"]
 
 [project.optional-dependencies]
 # 開発・テスト環境専用のパッケージ（uv sync --extra dev で導入）
@@ -66,7 +67,7 @@ ignore = []
 
 [tool.ruff.lint.isort]
 # 自分のプロジェクトのパッケージ名を指定（自動ソート時にローカルパッケージとして認識させるため）
-known-first-party = ["scraper"]
+known-first-party = ["app", "scraper"]
 force-sort-within-sections = true
 
 # ==========================================
