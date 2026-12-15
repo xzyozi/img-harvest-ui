@@ -22,6 +22,12 @@ def test_resolve_img_url(src: str, expected: str) -> None:
     assert resolve_img_url(BASE, src) == expected
 
 
+@pytest.mark.parametrize("src", ["", "   ", "\n\t", "#", "#top", "  #frag  "])
+def test_resolve_img_url_returns_none_for_empty_or_fragment_only(src: str) -> None:
+    # urljoin は空文字・# だけの src に対して base_url(ページ自身)を返してしまう
+    assert resolve_img_url(BASE, src) is None
+
+
 @pytest.mark.parametrize("ext", IMG_STYLE)
 def test_is_image_url_known_extensions(ext: str) -> None:
     assert is_image_url(f"https://example.com/a.{ext}")
