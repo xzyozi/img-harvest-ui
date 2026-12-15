@@ -1,0 +1,222 @@
+"""メイン画面(URL入力・画像表示・前後移動)。
+
+通信は BackgroundRunner のワーカーで行い、結果は after() の定期 poll で UI スレッドに戻す。
+検索や画像読み込みを連続で行った場合は、トークンで古い結果を捨てる。
+"""
+
+from collections.abc import Callable
+from functools import partial
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from PIL import Image, ImageTk
+
+from app.services.background import BackgroundRunner
+from app.services.image_loader import fit_size, load_image
+from app.services.search import describe_error, validate_search_url
+from app.services.viewer_state import ViewerState
+from app.storage.settings import Settings
+from scraper import SurDeep_imgthread
+
+POLL_INTERVAL_MS = 50
+RESIZE_DEBOUNCE_MS = 50
+CANVAS_BG = "#202020"
+CANVAS_FG = "#d0d0d0"
+
+
+class MainWindow:
+    def __init__(
+        self,
+        root: tk.Tk,
+        settings: Settings,
+        runner: BackgroundRunner | None = None,
+        collect: Callable[[str], list[str]] = SurDeep_imgthread,
+        image_loader: Callable[[str], Image.Image] = load_image,
+    ) -> None:
+        self.root = root
+        self.runner = runner or BackgroundRunner()
+        self.state = ViewerState()
+        self._collect = collect
+        self._image_loader = image_loader
+
+        self._search_token = 0
+        self._image_token = 0
+        self._image: Image.Image | None = None
+        self._photo: ImageTk.PhotoImage | None = None  # 参照を保持しないと表示が消える
+        self._resize_job: str | None = None
+
+        root.title("img-harvest-ui")
+        root.geometry(f"{settings.window_width}x{settings.window_height}")
+        root.minsize(480, 320)
+        self._build_widgets()
+        self._bind_events()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._poll_job: str | None = root.after(POLL_INTERVAL_MS, self._poll)
+
+    # --- 構築 ---
+
+    def _build_widgets(self) -> None:
+        top = ttk.Frame(self.root, padding=8)
+        top.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(top, text="URL").pack(side=tk.LEFT)
+        self.url_var = tk.StringVar()
+        self.url_entry = ttk.Entry(top, textvariable=self.url_var)
+        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        self.search_button = ttk.Button(top, text="検索", command=self.on_search)
+        self.search_button.pack(side=tk.LEFT)
+
+        self.status_var = tk.StringVar(value="URLを入力して検索してください")
+        ttk.Label(self.root, textvariable=self.status_var, anchor=tk.W, padding=(8, 4)).pack(side=tk.BOTTOM, fill=tk.X)
+
+        nav = ttk.Frame(self.root, padding=(8, 4))
+        nav.pack(side=tk.BOTTOM, fill=tk.X)
+        self.back_button = ttk.Button(nav, text="◀ BACK", command=self.on_prev)
+        self.back_button.pack(side=tk.LEFT)
+        self.position_var = tk.StringVar(value="0 / 0")
+        ttk.Label(nav, textvariable=self.position_var, anchor=tk.CENTER).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.next_button = ttk.Button(nav, text="NEXT ▶", command=self.on_next)
+        self.next_button.pack(side=tk.RIGHT)
+
+        self.canvas = tk.Canvas(self.root, background=CANVAS_BG, highlightthickness=0)
+        self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+    def _bind_events(self) -> None:
+        self.url_entry.bind("<Return>", lambda _event: self.on_search())
+        self.canvas.bind("<Configure>", lambda _event: self._schedule_render())
+        self.root.bind("<Left>", lambda _event: self._on_key(self.on_prev))
+        self.root.bind("<Right>", lambda _event: self._on_key(self.on_next))
+
+    def _on_key(self, action: Callable[[], None]) -> None:
+        # URL入力中のカーソル移動(左右キー)を前後移動として扱わない
+        if self.root.focus_get() is self.url_entry:
+            return
+        action()
+
+    # --- UIスレッドへの結果受け取り ---
+
+    def _poll(self) -> None:
+        try:
+            self.runner.poll()
+        finally:
+            self._poll_job = self.root.after(POLL_INTERVAL_MS, self._poll)
+
+    def shutdown(self) -> None:
+        """定期 poll とワーカーを止める。ウィンドウは閉じない。"""
+        if self._poll_job is not None:
+            self.root.after_cancel(self._poll_job)
+            self._poll_job = None
+        if self._resize_job is not None:
+            self.root.after_cancel(self._resize_job)
+            self._resize_job = None
+        self.runner.shutdown()
+
+    def on_close(self) -> None:
+        self.shutdown()
+        self.root.destroy()
+
+    # --- 検索 ---
+
+    def on_search(self) -> None:
+        url = validate_search_url(self.url_var.get())
+        if url is None:
+            messagebox.showwarning("URLを確認してください", "http:// または https:// で始まるURLを入力してください。")
+            return
+        self._search_token += 1
+        token = self._search_token
+        self.search_button.state(["disabled"])
+        self.status_var.set("画像URLを収集中...")
+        self.runner.submit(
+            partial(self._collect, url),
+            partial(self._on_collected, token),
+            partial(self._on_collect_error, token),
+        )
+
+    def _on_collected(self, token: int, urls: list[str]) -> None:
+        if token != self._search_token:
+            return
+        self.search_button.state(["!disabled"])
+        self.state.load(urls)
+        if not urls:
+            self._clear_image("画像が見つかりませんでした(0件)")
+            self.status_var.set("画像が見つかりませんでした(0件)")
+            self._update_position()
+            return
+        self.status_var.set(f"{len(urls)}件の画像URLを収集しました")
+        self._show_current()
+
+    def _on_collect_error(self, token: int, exc: Exception) -> None:
+        if token != self._search_token:
+            return
+        self.search_button.state(["!disabled"])
+        self.status_var.set("画像URLの収集に失敗しました")
+        messagebox.showerror("収集エラー", describe_error(exc))
+
+    # --- 表示 ---
+
+    def on_next(self) -> None:
+        self.state.next()
+        self._show_current()
+
+    def on_prev(self) -> None:
+        self.state.prev()
+        self._show_current()
+
+    def _show_current(self) -> None:
+        self._update_position()
+        url = self.state.current_url
+        if url is None:
+            return
+        self._image_token += 1
+        token = self._image_token
+        self.status_var.set(f"読み込み中: {url}")
+        self.runner.submit(
+            partial(self._image_loader, url),
+            partial(self._on_image_loaded, token, url),
+            partial(self._on_image_error, token, url),
+        )
+
+    def _on_image_loaded(self, token: int, url: str, image: Image.Image) -> None:
+        if token != self._image_token:
+            return
+        self._image = image
+        self.status_var.set(url)
+        self._render()
+
+    def _on_image_error(self, token: int, url: str, exc: Exception) -> None:
+        if token != self._image_token:
+            return
+        self._clear_image("画像を読み込めませんでした")
+        self.status_var.set(f"読み込み失敗: {url} ({describe_error(exc)})")
+
+    def _update_position(self) -> None:
+        number = self.state.index + 1 if self.state.count else 0
+        self.position_var.set(f"{number} / {self.state.count}")
+
+    def _clear_image(self, message: str) -> None:
+        self._image = None
+        self._photo = None
+        self.canvas.delete("all")
+        self.canvas.create_text(
+            self.canvas.winfo_width() // 2,
+            self.canvas.winfo_height() // 2,
+            text=message,
+            fill=CANVAS_FG,
+            tags="message",
+        )
+
+    def _schedule_render(self) -> None:
+        # ウィンドウのドラッグ中に連続発生する Configure を間引く
+        if self._resize_job is not None:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(RESIZE_DEBOUNCE_MS, self._render)
+
+    def _render(self) -> None:
+        self._resize_job = None
+        if self._image is None:
+            return
+        box_w, box_h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        size = fit_size(self._image.width, self._image.height, box_w, box_h)
+        resized = self._image.resize(size, Image.Resampling.LANCZOS)
+        self._photo = ImageTk.PhotoImage(resized)
+        self.canvas.delete("all")
+        self.canvas.create_image(box_w // 2, box_h // 2, image=self._photo, anchor=tk.CENTER)
