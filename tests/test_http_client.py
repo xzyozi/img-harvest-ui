@@ -5,10 +5,13 @@ from scraper import http_client
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int = 200, content: bytes = b"", text: str = "") -> None:
+    def __init__(
+        self, status_code: int = 200, content: bytes = b"", text: str = "", url: str = "https://example.com/"
+    ) -> None:
         self.status_code = status_code
         self.content = content
         self.text = text
+        self.url = url  # リダイレクト後の URL
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -27,6 +30,15 @@ def test_fetch_tree_parses_html(monkeypatch: pytest.MonkeyPatch) -> None:
     tree = http_client.fetch_tree("https://example.com/")
     assert tree.xpath("//img/@src") == ["a.jpg"]
     assert seen == {"url": "https://example.com/", "timeout": http_client.DEFAULT_TIMEOUT}
+
+
+def test_fetch_tree_sets_base_url_to_final_url_after_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """リダイレクト後の URL(response.url)が tree の基準 URL になる。"""
+    response = _FakeResponse(content=b"<html><body><img src='x.jpg'></body></html>", url="https://example.com/final/")
+    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: response)
+
+    tree = http_client.fetch_tree("http://example.com/start")
+    assert tree.base_url == "https://example.com/final/"
 
 
 def test_fetch_tree_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
