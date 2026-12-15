@@ -139,7 +139,32 @@ def test_img_webs_srclist_merges_pages_and_waits_between_pages(monkeypatch: pyte
         "https://b.example.com/2.jpg",
         "https://b.example.com/3.jpg",
     ]
-    assert sleeps == [image_scraper.PAGE_INTERVAL_SEC] * 2
+    assert sleeps == [image_scraper.PAGE_INTERVAL_SEC]  # 2ページなら、ページ間の1回だけ(最後のページの後は待たない)
+
+
+def test_img_webs_srclist_waits_between_fetches_but_not_before_first_or_after_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        events.append(f"fetch {url}")
+        return html.fromstring("<html><body></body></html>")
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: events.append("sleep"))
+
+    image_scraper.img_webS_srcList(["a", "b", "c"])
+    assert events == ["fetch a", "sleep", "fetch b", "sleep", "fetch c"]
+
+
+def test_img_webs_srclist_does_not_wait_for_a_single_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring("<html><body></body></html>"))
+    monkeypatch.setattr(image_scraper.time, "sleep", sleeps.append)
+
+    image_scraper.img_webS_srcList(["https://a.example.com/"])
+    assert sleeps == []
 
 
 # --- 空の src / href(#14) ---
@@ -259,7 +284,7 @@ def test_img_webs_srclist_skips_failed_url_and_keeps_others(
 
     assert result == ["https://a.example.com/1.jpg", "https://c.example.com/3.jpg"]
     assert any(failing in record.getMessage() for record in caplog.records)  # 失敗した URL がログに残る
-    assert len(sleeps) == 3
+    assert len(sleeps) == 2  # 3件の間の2回。失敗した URL があっても、待機は続ける
 
 
 def test_img_webs_srclist_keeps_results_collected_before_failure(monkeypatch: pytest.MonkeyPatch) -> None:
