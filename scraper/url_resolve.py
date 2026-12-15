@@ -1,10 +1,17 @@
 """画像URLの正規化。GUI に依存しない。"""
 
+import re
 from urllib.parse import urljoin, urlparse
 
 IMG_STYLE = ["jpg", "png", "gif", "jpeg", "webp"]  # 画像として扱う拡張子(ドットなし・小文字)
 SVG_EXTENSIONS = (".svg", ".svgz")  # Pillow で読めない画像。既定では収集結果から除く(#38)
 FETCHABLE_SCHEMES = ("http", "https")  # requests で取得できるスキーム
+_CSS_URL = re.compile(r"url\(\s*(['\"]?)(.+?)\1\s*\)", re.IGNORECASE)
+
+
+def extract_css_urls(style_text: str) -> list[str]:
+    """style 属性などの文字列から CSS の url(...) 内の参照文字列を出現順で返す。"""
+    return [match.group(2) for match in _CSS_URL.finditer(style_text)]
 
 
 def resolve_img_url(base_url: str, src: str) -> str | None:

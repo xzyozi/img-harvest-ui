@@ -5,11 +5,13 @@
 """
 
 from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import requests
 
-from scraper import http_client
+from scraper import http_client, plugins
 
 
 class FakeResponse:
@@ -32,7 +34,7 @@ class FakeResponse:
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
-            raise requests.HTTPError(f"{self.status_code}", response=self)
+            raise requests.HTTPError(f"{self.status_code}", response=cast(Any, self))
 
     def iter_content(self, chunk_size: int = 1) -> Iterator[bytes]:
         if self._chunks is not None:
@@ -46,12 +48,15 @@ class FakeResponse:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_http(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolate_http(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     def blocked(url: str, headers: dict[str, str] | None = None) -> FakeResponse:
         raise AssertionError(f"テスト中に実ネットワークへアクセスしようとした: {url}")
 
     monkeypatch.setattr(http_client, "_get", blocked)
     monkeypatch.setattr(http_client, "_robots_cache", {})
+    monkeypatch.setattr(plugins, "DEFAULT_PLUGIN_DIR", tmp_path / "no_plugins")
+    plugins.clear_fallback_collectors()
     http_client.configure(http_client.HttpConfig())
     yield
+    plugins.clear_fallback_collectors()
     http_client.configure(http_client.HttpConfig())

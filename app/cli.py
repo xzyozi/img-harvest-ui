@@ -25,6 +25,7 @@ from scraper import SurDeep_imgthread, img_webS_srcList
 from scraper.diagnostics import inspect_tree
 from scraper.http_client import configure as configure_http
 from scraper.http_client import fetch_tree, safe_url
+from scraper.plugins import load_plugins
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "DEBUG" if args.verbose else settings.log_level, DEFAULT_LOG_DIR if settings.log_to_file else None
     )
     configure_http(settings.http_config())
+    load_plugins()
 
     handlers = {"collect": cmd_collect, "inspect": cmd_inspect}
     return handlers[args.command](args)
