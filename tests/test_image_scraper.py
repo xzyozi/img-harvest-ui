@@ -65,9 +65,8 @@ def test_web_p_imgsrc_only_images_inside_paragraph(tree: html.HtmlElement) -> No
     assert image_scraper.web_P_imgsrc(PAGE_URL, tree) == ["https://example.com/p/inside_p.gif"]
 
 
-def test_deta_slider_returns_data_src_as_is(tree: html.HtmlElement) -> None:
-    # 既知の制限: data-src は絶対化されない
-    assert image_scraper.detaSlider(PAGE_URL, tree) == ["/lazy/slide1.webp"]
+def test_deta_slider_resolves_data_src_to_absolute_url(tree: html.HtmlElement) -> None:
+    assert image_scraper.detaSlider(PAGE_URL, tree) == ["https://example.com/lazy/slide1.webp"]
 
 
 @pytest.mark.parametrize(
@@ -119,7 +118,7 @@ def test_sur_deep_imgthread_fetches_once_and_merges_in_fixed_order(monkeypatch: 
         "https://other.example.org/big2.png",
         # img_web_Aimgsrc / web_P_imgsrc は既出のため追加されない
         # detaSlider
-        "/lazy/slide1.webp",
+        "https://example.com/lazy/slide1.webp",
     ]
     assert calls == [PAGE_URL]  # ページ取得は1回だけ
 
@@ -139,7 +138,32 @@ def test_img_webs_srclist_merges_pages_and_waits_between_pages(monkeypatch: pyte
         "https://b.example.com/2.jpg",
         "https://b.example.com/3.jpg",
     ]
-    assert sleeps == [image_scraper.PAGE_INTERVAL_SEC] * 2
+    assert sleeps == [image_scraper.PAGE_INTERVAL_SEC]  # 2ページなら、ページ間の1回だけ(最後のページの後は待たない)
+
+
+def test_img_webs_srclist_waits_between_fetches_but_not_before_first_or_after_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        events.append(f"fetch {url}")
+        return html.fromstring("<html><body></body></html>")
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: events.append("sleep"))
+
+    image_scraper.img_webS_srcList(["a", "b", "c"])
+    assert events == ["fetch a", "sleep", "fetch b", "sleep", "fetch c"]
+
+
+def test_img_webs_srclist_does_not_wait_for_a_single_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring("<html><body></body></html>"))
+    monkeypatch.setattr(image_scraper.time, "sleep", sleeps.append)
+
+    image_scraper.img_webS_srcList(["https://a.example.com/"])
+    assert sleeps == []
 
 
 # --- 空の src / href(#14) ---
@@ -175,7 +199,7 @@ def blank_tree() -> html.HtmlElement:
         (image_scraper.img_web_AHREFsrc, ["https://example.com/full/ok.jpg"]),
         (image_scraper.img_web_Aimgsrc, []),
         (image_scraper.web_P_imgsrc, ["https://example.com/dir/in_p.png"]),
-        (image_scraper.detaSlider, ["/lazy/ok.webp"]),
+        (image_scraper.detaSlider, ["https://example.com/lazy/ok.webp"]),
     ],
 )
 def test_extractors_skip_blank_src_and_never_return_the_page_itself(
@@ -198,7 +222,7 @@ def test_sur_deep_imgthread_skips_blank_src(monkeypatch: pytest.MonkeyPatch) -> 
         "https://example.com/dir/ok.jpg",
         "https://example.com/dir/in_p.png",
         "https://example.com/full/ok.jpg",
-        "/lazy/ok.webp",
+        "https://example.com/lazy/ok.webp",
     ]
 
 
@@ -259,7 +283,7 @@ def test_img_webs_srclist_skips_failed_url_and_keeps_others(
 
     assert result == ["https://a.example.com/1.jpg", "https://c.example.com/3.jpg"]
     assert any(failing in record.getMessage() for record in caplog.records)  # 失敗した URL がログに残る
-    assert len(sleeps) == 3
+    assert len(sleeps) == 2  # 3件の間の2回。失敗した URL があっても、待機は続ける
 
 
 def test_img_webs_srclist_keeps_results_collected_before_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -405,3 +429,48 @@ def test_absolute_src_is_not_affected_by_base_href() -> None:
     assert image_scraper.img_web_surfaceList(REQUESTED_URL, _tree(page, base_url=FINAL_URL)) == [
         "https://other.example.org/y.jpg"
     ]
+
+
+# --- 遅延読み込み(data-src)の絶対化 ---
+
+LAZY_HTML = """
+<html><body>
+  <img src="/lazy/a.jpg" data-src="/lazy/a.jpg">
+  <img src="placeholder.gif" data-src="b.jpg">
+  <img data-src="https://cdn.example.net/c.jpg">
+</body></html>
+"""
+
+
+def test_data_src_is_deduplicated_with_src_of_the_same_image() -> None:
+    """src(絶対)と data-src(相対)が同じ画像を指す場合に、1件にまとまる。"""
+    tree = _tree(LAZY_HTML)
+    merged = image_scraper._dedupe(
+        image_scraper.img_web_surfaceList(PAGE_URL, tree) + image_scraper.detaSlider(PAGE_URL, tree)
+    )
+    assert merged == [
+        "https://example.com/lazy/a.jpg",  # src と data-src の重複は1件
+        "https://example.com/dir/placeholder.gif",
+        "https://example.com/dir/b.jpg",
+        "https://cdn.example.net/c.jpg",
+    ]
+
+
+def test_data_src_uses_redirected_url_and_base_href() -> None:
+    tree = _tree('<html><body><img data-src="x.jpg"></body></html>', base_url=FINAL_URL)
+    assert image_scraper.detaSlider(REQUESTED_URL, tree) == ["https://example.com/gallery/x.jpg"]
+
+    page = '<html><head><base href="/assets/"></head><body><img data-src="x.jpg"></body></html>'
+    assert image_scraper.detaSlider(REQUESTED_URL, _tree(page, base_url=FINAL_URL)) == [
+        "https://example.com/assets/x.jpg"
+    ]
+
+
+def test_sur_deep_imgthread_collects_lazy_images_as_absolute_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(LAZY_HTML))
+    result = image_scraper.SurDeep_imgthread(PAGE_URL)
+
+    assert "https://example.com/lazy/a.jpg" in result
+    assert result.count("https://example.com/lazy/a.jpg") == 1
+    assert "https://example.com/dir/b.jpg" in result
+    assert not [item for item in result if item.startswith("/") or not item.startswith("http")]  # 相対URLが残らない

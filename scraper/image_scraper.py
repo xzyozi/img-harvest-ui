@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 from lxml import etree, html
 import requests
 
-from scraper.http_client import fetch_tree, is_allowed_by_robots
+from scraper.http_client import fetch_tree
 from scraper.url_resolve import is_image_url, resolve_img_url
 
 logger = logging.getLogger(__name__)
@@ -69,14 +69,16 @@ def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[
 
 
 def img_webS_srcList(urls: list[str]) -> list[str]:
-    """複数URLに対する `//img/@src` と `a/img/@src` を統合して返す。ページ間は待機する。
+    """複数URLに対する `//img/@src` を統合して返す。2件目以降の取得の前に待機する。
 
     取得に失敗した URL は、ログに残して飛ばす。
     ただし、すべての URL が失敗した場合は、最初のエラーを送出する(0件との区別のため)。
     """
     img_tags: list[str] = []
     errors: list[Exception] = []
-    for url in urls:
+    for index, url in enumerate(urls):
+        if index > 0:
+            time.sleep(PAGE_INTERVAL_SEC)  # ページ間の待機(複数ページの連続取得用)。最後のページの後は待たない
         try:
             tree = fetch_tree(url)
         except _FETCH_ERRORS as exc:
@@ -86,37 +88,10 @@ def img_webS_srcList(urls: list[str]) -> list[str]:
             try:
                 img_tags.extend(_resolve_xpath(url, tree, "//img/@src"))
             except Exception:
-                logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
-            try:
-                img_tags.extend(_resolve_xpath(url, tree, "a/img/@src"))
-            except Exception:
-                logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
-
-        time.sleep(PAGE_INTERVAL_SEC)  # ページ間の待機(複数ページの連続取得用)
+                logger.warning("img_webS_srcList failed: %s", url, exc_info=True)
 
     if urls and len(errors) == len(urls):
         raise errors[0]
-    return _dedupe(img_tags)
-
-
-def deepHTML_img(url: str) -> list[str]:
-    """リンク先ページを取得して画像を探す。現在は未使用。
-
-    既知の制限: XPath `/img/@src` は html ルート直下の img だけを指すため、通常は何も取得できない。
-    """
-    img_tags: list[str] = []
-    tree = fetch_tree(url)
-    try:
-        for href in tree.xpath("//a/@href"):
-            # 連続取得: robots.txt を確認し、リンク先ごとに待機する
-            link = resolve_img_url(_base_of(url, tree), href)
-            if link is None or not is_allowed_by_robots(link):
-                continue
-            time.sleep(PAGE_INTERVAL_SEC)
-            tree_link = fetch_tree(link)
-            img_tags.extend(_resolve_all(url, tree_link.xpath("/img/@src")))
-    except Exception:
-        logger.warning("deepHTML_img failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
 
 
@@ -149,16 +124,11 @@ def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
 
 
 def detaSlider(url: str, tree: html.HtmlElement | None = None) -> list[str]:
-    """`//img/@data-src` を返す。
-
-    既知の制限: 他の関数と異なり、相対URLを絶対化しない(旧 image_scraper.py の挙動を維持)。
-    """
+    """`//img/@data-src`(遅延読み込みの画像)を絶対URLで返す。"""
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for src in tree.xpath("//img/@data-src"):
-            if src.strip():  # 空の data-src は除く(値そのものは変えない)
-                img_tags.append(src)
+        img_tags.extend(_resolve_xpath(url, tree, "//img/@data-src"))
     except Exception:
         logger.warning("detaSlider failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
