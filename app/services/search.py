@@ -27,6 +27,12 @@ def describe_error(exc: Exception) -> str:
     if isinstance(exc, requests.HTTPError):
         status = exc.response.status_code if exc.response is not None else None
         return f"サーバーがエラーを返しました(HTTP {status})。" if status else "サーバーがエラーを返しました。"
+    if isinstance(exc, requests.exceptions.SSLError):
+        # SSLError は ConnectionError の子クラスのため、先に判定する
+        return (
+            "証明書を検証できませんでした。社内ネットワークなどで通信が中継されている場合は、"
+            "設定 [http] ca_bundle に、その証明書(PEM 形式)のファイルを指定してください。"
+        )
     if isinstance(exc, requests.ConnectionError):
         return "サーバーに接続できませんでした。"
     if isinstance(exc, FetchError):

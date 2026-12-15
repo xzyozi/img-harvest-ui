@@ -60,6 +60,14 @@ def test_describe_error_connection() -> None:
     assert "接続できません" in describe_error(requests.ConnectionError())
 
 
+def test_describe_error_ssl_certificate_error_explains_the_remedy() -> None:
+    """SSLError は ConnectionError の子クラスだが、「接続できない」とは別の原因と対処を示す。"""
+    message = describe_error(requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED"))
+    assert "証明書" in message
+    assert "ca_bundle" in message
+    assert "接続できません" not in message
+
+
 def test_describe_error_other_includes_type_and_message() -> None:
     assert describe_error(ValueError("bad")) == "ValueError: bad"
 
