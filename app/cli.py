@@ -1,0 +1,207 @@
+"""コマンドラインから収集・検証を行う。GUI なしで、同じ収集処理を動かせる。
+
+    uv run python -m app.cli collect URL [URL ...] [--verify N] [--limit N] [--json]
+    uv run python -m app.cli inspect URL [--json]
+
+結果は標準出力、ログは標準エラーに出す。終了コード:
+    0 成功 / 1 取得に失敗 / 2 引数が不正 / 3 収集は成功したが 0 件 / 4 --verify で読み込めない画像があった
+"""
+
+import argparse
+from collections.abc import Sequence
+import json
+import logging
+from pathlib import Path
+import sys
+from typing import Any
+
+from PIL import Image
+
+from app.logging_setup import configure_logging
+from app.services.image_loader import load_image
+from app.services.search import describe_error, validate_search_url
+from app.storage.settings import DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, load_settings
+from scraper import SurDeep_imgthread, img_webS_srcList
+from scraper.diagnostics import inspect_tree
+from scraper.http_client import configure as configure_http
+from scraper.http_client import fetch_tree, safe_url
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_NO_IMAGES = 3
+EXIT_VERIFY_FAILED = 4
+
+SAMPLE_MISSED = 3  # inspect で、取りこぼしの例として表示する件数
+
+EXIT_CODES_HELP = (
+    "終了コード: 0 成功 / 1 取得に失敗 / 2 引数が不正 / 3 収集は成功したが 0 件 / 4 --verify で読み込めない画像があった"
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.cli",
+        description="画像URLの収集と検証を、画面なしで行う。",
+        epilog=EXIT_CODES_HELP,
+    )
+    parser.add_argument(
+        "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="設定ファイル(INI)。既定: data/config.ini"
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="ログを DEBUG にする(標準エラーと data/logs/app.log)"
+    )
+    parser.add_argument("--json", action="store_true", help="結果を JSON で出す")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    collect = sub.add_parser(
+        "collect",
+        help="画像URLを収集する",
+        description="URL が1つなら1ページを収集する。複数なら、robots.txt を確認しながら順に取得する。",
+    )
+    collect.add_argument("urls", nargs="+", metavar="URL", help="http:// または https:// で始まる URL")
+    collect.add_argument("--limit", type=int, metavar="N", help="表示する URL を先頭 N 件にする(件数は全体を表示)")
+    collect.add_argument(
+        "--verify", type=int, default=0, metavar="N", help="先頭 N 枚を実際に取得して、読み込めるか確認する"
+    )
+
+    inspect = sub.add_parser(
+        "inspect",
+        help="ページ内の画像の書き方ごとに、収集の取りこぼしを調べる",
+        description="srcset や data-original など、収集していない書き方の画像を見つける(#21)。",
+    )
+    inspect.add_argument("url", metavar="URL")
+    return parser
+
+
+def _emit(args: argparse.Namespace, payload: dict[str, Any], text_lines: list[str]) -> None:
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(text_lines))
+
+
+def _verify(urls: list[str], count: int, referer: str) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for url in urls[:count]:
+        try:
+            image = load_image(url, referer)
+        except Exception as exc:
+            logger.debug("verify failed: %s", safe_url(url), exc_info=True)
+            results.append({"url": url, "ok": False, "error": type(exc).__name__, "message": describe_error(exc)})
+        else:
+            results.append(_image_result(url, image))
+    return results
+
+
+def _image_result(url: str, image: Image.Image) -> dict[str, Any]:
+    return {"url": url, "ok": True, "width": image.width, "height": image.height, "format": image.format}
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    urls: list[str] = []
+    for raw in args.urls:
+        checked = validate_search_url(raw)
+        if checked is None:
+            print(f"error: http:// または https:// で始まる URL を指定してください: {raw}", file=sys.stderr)
+            return EXIT_USAGE
+        urls.append(checked)
+    if args.limit is not None and args.limit < 0:
+        print("error: --limit には 0 以上を指定してください", file=sys.stderr)
+        return EXIT_USAGE
+    if args.verify < 0:
+        print("error: --verify には 0 以上を指定してください", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
+        collected = SurDeep_imgthread(urls[0]) if len(urls) == 1 else img_webS_srcList(urls)
+    except Exception as exc:
+        logger.warning("collect failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        print(f"error: {describe_error(exc)}", file=sys.stderr)
+        return EXIT_FAILED
+
+    shown = collected if args.limit is None else collected[: args.limit]
+    verified = _verify(collected, args.verify, referer=urls[0]) if args.verify else []
+
+    payload: dict[str, Any] = {"sources": urls, "count": len(collected), "urls": shown, "verify": verified}
+    lines = [f"収集: {len(collected)} 件 ({', '.join(safe_url(u) for u in urls)})"]
+    lines += [f"{index:4d}  {url}" for index, url in enumerate(shown, start=1)]
+    if len(shown) < len(collected):
+        lines.append(f"      ... 他 {len(collected) - len(shown)} 件")
+    if verified:
+        lines.append(f"検証: 先頭 {len(verified)} 枚を取得")
+        for item in verified:
+            if item["ok"]:
+                lines.append(f"  OK    {item['width']}x{item['height']} {item['format']}  {safe_url(item['url'])}")
+            else:
+                lines.append(f"  FAIL  {item['error']}: {item['message']}  {safe_url(item['url'])}")
+    _emit(args, payload, lines)
+
+    if not collected:
+        return EXIT_NO_IMAGES
+    return EXIT_VERIFY_FAILED if any(not item["ok"] for item in verified) else EXIT_OK
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    url = validate_search_url(args.url)
+    if url is None:
+        print(f"error: http:// または https:// で始まる URL を指定してください: {args.url}", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
+        tree = fetch_tree(url)
+        collected = set(SurDeep_imgthread(url))
+    except Exception as exc:
+        logger.warning("inspect failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        print(f"error: {describe_error(exc)}", file=sys.stderr)
+        return EXIT_FAILED
+
+    reports = inspect_tree(url, tree)
+    rows: list[dict[str, Any]] = []
+    lines = [f"調査: {safe_url(url)}  収集できた画像URL: {len(collected)} 件", ""]
+    lines.append(f"{'書き方':<44} {'見つかった':>6} {'収集済み':>6} {'未収集':>6}")
+    for report in reports:
+        missed = report.missed(collected)
+        rows.append(
+            {
+                "name": report.name,
+                "found": len(report.urls),
+                "collected": len(report.urls) - len(missed),
+                "missed": missed,
+            }
+        )
+        lines.append(f"{report.name:<44} {len(report.urls):>6} {len(report.urls) - len(missed):>6} {len(missed):>6}")
+    for row in rows:
+        if row["missed"]:
+            lines.append("")
+            lines.append(f"未収集の例 [{row['name']}]")
+            lines += [f"  {safe_url(item)}" for item in row["missed"][:SAMPLE_MISSED]]
+    _emit(args, {"source": url, "collected": len(collected), "sources": rows}, lines)
+    return EXIT_OK
+
+
+def _use_utf8_when_piped() -> None:
+    """標準出力が端末でないとき(パイプやリダイレクト)は UTF-8 に固定する。端末では Python が自動で正しく表示する。"""
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _use_utf8_when_piped()
+    args = build_parser().parse_args(argv)
+
+    settings = load_settings(args.config)
+    configure_logging(
+        "DEBUG" if args.verbose else settings.log_level, DEFAULT_LOG_DIR if settings.log_to_file else None
+    )
+    configure_http(settings.http_config())
+
+    handlers = {"collect": cmd_collect, "inspect": cmd_inspect}
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
