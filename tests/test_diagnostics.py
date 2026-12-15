@@ -35,9 +35,9 @@ def test_each_way_of_writing_an_image_is_detected_and_resolved() -> None:
     assert found["img[data-src]"] == [f"{base}b.jpg"]
     assert found["img[data-original]"] == [f"{base}c.jpg"]
     assert found["img[data-lazy-src]"] == [f"{base}d.jpg"]
-    assert found["img[srcset]"] == [f"{base}e-1x.jpg", f"{base}e-2x.jpg"]
-    assert found["img[data-srcset]"] == [f"{base}f-400.jpg", f"{base}f-800.jpg"]  # カンマの後に空白がなくても分ける
-    assert found["source[srcset]"] == [f"{base}g.webp", f"{base}g-2x.webp"]
+    # srcset は、収集と同じく、要素ごとに最大の候補を1つ数える。srcset と data-srcset が両方ある要素は、候補を合わせて最大を選ぶ
+    assert found["img[srcset/data-srcset] の最大"] == [f"{base}f-800.jpg"]
+    assert found["source[srcset] の最大"] == [f"{base}g-2x.webp"]
     assert found["a[href] 画像の拡張子"] == [f"{base}big.JPG?w=800"]
     assert found["style の background-image"] == [f"{base}bg1.jpg", f"{base}bg2.png", f"{base}bg3.gif"]
     assert found["meta og:image"] == ["https://example.com/og/cover.jpg"]
@@ -66,7 +66,23 @@ def test_redirected_base_url_is_used() -> None:
 
 def test_srcset_ignores_blank_entries() -> None:
     found = _by_name('<html><body><img srcset=" , a.jpg 1x, ,b.jpg 2x,"></body></html>')
-    assert found["img[srcset]"] == ["https://example.com/dir/a.jpg", "https://example.com/dir/b.jpg"]
+    assert found["img[srcset/data-srcset] の最大"] == ["https://example.com/dir/b.jpg"]  # 最大の1つ
+
+
+def test_srcset_reports_one_best_candidate_per_element() -> None:
+    page = '<html><body><img srcset="a-1x.jpg 1x, a-2x.jpg 2x"><img srcset="b-400.jpg 400w, b-800.jpg 800w"></body></html>'
+    found = _by_name(page)
+    assert found["img[srcset/data-srcset] の最大"] == ["https://example.com/dir/a-2x.jpg", "https://example.com/dir/b-800.jpg"]
+
+
+def test_data_srcset_alone_is_reported() -> None:
+    found = _by_name('<html><body><img src="p.gif" data-srcset="r-300.jpg 300w, r-900.jpg 900w"></body></html>')
+    assert found["img[srcset/data-srcset] の最大"] == ["https://example.com/dir/r-900.jpg"]
+
+
+def test_srcset_with_commas_in_urls_is_parsed_per_spec() -> None:
+    page = '<html><body><img srcset="https://c.example/w_100,h_100/x.jpg 100w, https://c.example/w_900,h_900/x.jpg 900w"></body></html>'
+    assert _by_name(page)["img[srcset/data-srcset] の最大"] == ["https://c.example/w_900,h_900/x.jpg"]
 
 
 def test_missed_returns_urls_not_in_the_collected_result() -> None:

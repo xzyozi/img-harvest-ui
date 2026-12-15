@@ -158,6 +158,27 @@ def test_invalid_user_agent_falls_back_to_default(tmp_path: Path, user_agent: st
     assert loaded.user_agent == Settings().user_agent
 
 
+def test_include_svg_defaults_to_false_and_can_be_enabled(tmp_path: Path) -> None:
+    assert Settings().include_svg is False
+    assert load_settings(tmp_path / "none.ini").include_svg is False
+    assert load_settings(_write(tmp_path / "c.ini", "[collect]\ninclude_svg = true\n")).include_svg is True
+    assert load_settings(_write(tmp_path / "c2.ini", "[collect]\ninclude_svg = yes\n")).include_svg is True
+    assert load_settings(_write(tmp_path / "c3.ini", "[collect]\ninclude_svg = false\n")).include_svg is False
+
+
+def test_invalid_include_svg_falls_back_to_default_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.storage.settings"):
+        loaded = load_settings(_write(tmp_path / "c.ini", "[collect]\ninclude_svg = maybe\n"))
+    assert loaded.include_svg is False
+    assert any("include_svg" in record.getMessage() for record in caplog.records)
+
+
+def test_include_svg_does_not_affect_http_config() -> None:
+    assert Settings(include_svg=True).http_config() == Settings().http_config()
+
+
 def test_ca_bundle_is_no_longer_a_setting(tmp_path: Path) -> None:
     """証明書の指定は、リポジトリの設定では扱わない(環境変数 REQUESTS_CA_BUNDLE を使う)。INI に書かれても無視する。"""
     loaded = load_settings(_write(tmp_path / "c.ini", "[http]\nca_bundle = something.pem\nmax_page_mb = 4\n"))

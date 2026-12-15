@@ -38,6 +38,8 @@ class Settings:
     max_image_mb: int = _HTTP.max_image_bytes // _MB
     page_interval_sec: float = _HTTP.page_interval_sec
     send_referer: bool = _HTTP.send_referer
+    # [collect]
+    include_svg: bool = False
     # [logging]
     log_level: str = "INFO"
     log_to_file: bool = True
@@ -65,6 +67,7 @@ _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "max_image_mb": ("http", "max_image_mb", "positive_int"),
     "page_interval_sec": ("http", "page_interval", "non_negative_float"),
     "send_referer": ("http", "send_referer", "bool"),
+    "include_svg": ("collect", "include_svg", "bool"),
     "log_level": ("logging", "level", "log_level"),
     "log_to_file": ("logging", "to_file", "bool"),
 }

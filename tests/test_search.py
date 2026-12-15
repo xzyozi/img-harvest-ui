@@ -50,6 +50,27 @@ def test_describe_error_http_status_is_shown() -> None:
     assert "HTTP 503" in describe_error(_http_error(503))
 
 
+def test_describe_error_http_403_explains_that_the_site_may_refuse_automated_access() -> None:
+    message = describe_error(_http_error(403))
+    assert "HTTP 403" in message
+    assert "拒否" in message
+    assert "可能性" in message  # サイトの意図を断定しない
+
+
+def test_describe_error_http_429_suggests_retrying_later() -> None:
+    message = describe_error(_http_error(429))
+    assert "HTTP 429" in message
+    assert "時間をおいて" in message
+
+
+@pytest.mark.parametrize("status", [400, 401, 404, 410, 500, 502, 503])
+def test_describe_error_other_http_statuses_keep_the_generic_message(status: int) -> None:
+    message = describe_error(_http_error(status))
+    assert f"HTTP {status}" in message
+    assert "拒否" not in message
+    assert "時間をおいて" not in message
+
+
 def test_describe_error_http_without_response() -> None:
     message = describe_error(_http_error(None))
     assert "サーバーがエラー" in message

@@ -3,6 +3,8 @@
 from urllib.parse import urljoin, urlparse
 
 IMG_STYLE = ["jpg", "png", "gif", "jpeg", "webp"]  # 画像として扱う拡張子(ドットなし・小文字)
+SVG_EXTENSIONS = (".svg", ".svgz")  # Pillow で読めない画像。既定では収集結果から除く(#38)
+FETCHABLE_SCHEMES = ("http", "https")  # requests で取得できるスキーム
 
 
 def resolve_img_url(base_url: str, src: str) -> str | None:
@@ -10,16 +12,26 @@ def resolve_img_url(base_url: str, src: str) -> str | None:
 
     urljoin は `//host/x`、`/x`、`./x`、`../x`、クエリ付きを標準仕様どおりに扱う。
 
-    空の src と、`#` だけで始まる src は None を返す。urljoin はこれらに対して base_url
-    (ページ自身のURL)を返すため、そのままでは画像として結果に混ざる。
+    次のものは None を返す。
+    - 空の src と、`#` だけで始まる src。urljoin はこれらに対して base_url(ページ自身のURL)を返すため、
+      そのままでは画像として結果に混ざる。
+    - http(s) 以外の URL(`data:`、`javascript:`、`blob:`、`mailto:` など)。取得できないため。
     """
     stripped = src.strip()
     if not stripped or stripped.startswith("#"):
         return None
-    return urljoin(base_url, stripped)
+    resolved = urljoin(base_url, stripped)
+    if urlparse(resolved).scheme not in FETCHABLE_SCHEMES:
+        return None
+    return resolved
 
 
 def is_image_url(url: str) -> bool:
     """URL のパス部分の拡張子で画像か判定する。クエリ・フラグメントと大文字小文字は無視する。"""
     path = urlparse(url).path.lower()
     return path.endswith(tuple(f".{ext}" for ext in IMG_STYLE))
+
+
+def is_svg_url(url: str) -> bool:
+    """URL のパス部分の拡張子が SVG か。クエリ・フラグメントと大文字小文字は無視する。"""
+    return urlparse(url).path.lower().endswith(SVG_EXTENSIONS)

@@ -414,16 +414,106 @@ def test_sur_deep_imgthread_logs_counts_per_extractor_for_coverage_checks(
         image_scraper.SurDeep_imgthread(PAGE_URL)
 
     message = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("SurDeep_imgthread"))
-    assert "image URLs (img=4 a_href=2 a_img=1 p_img=1 data_src=1)" in message
+    assert "image URLs (img=4 a_href=2 a_img=1 p_img=1 data_src=1 srcset=0)" in message
 
 
 def test_sur_deep_imgthread_logs_img_element_count_when_nothing_found(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring("<html><body><img srcset='a.jpg 1x'></body></html>"))
+    # data: だけの画像は、取得できないため収集されない(0件になる)
+    page = '<html><body><img src="data:image/gif;base64,AAAA"></body></html>'
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
     with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
         assert image_scraper.SurDeep_imgthread(PAGE_URL) == []
     assert any("no images found" in r.getMessage() and "1 <img>" in r.getMessage() for r in caplog.records)
+
+
+# --- srcset(#37) ---
+
+SRCSET_HTML = """
+<html><body>
+  <img src="small.jpg" srcset="small.jpg 400w, large.jpg 1600w, medium.jpg 800w">
+  <img src="dpr.jpg" srcset="dpr.jpg 1x, dpr-2x.jpg 2x">
+  <img src="same.jpg" srcset="same.jpg 400w, same-big.jpg 1200w">
+  <img src="placeholder.gif" data-srcset="real-300.jpg 300w, real-900.jpg 900w">
+  <picture>
+    <source srcset="pic.webp 1x, pic-2x.webp 2x" type="image/webp">
+    <img src="pic.jpg">
+  </picture>
+  <img src="nosrcset.jpg">
+</body></html>
+"""
+
+
+def test_img_srcset_picks_the_largest_candidate_per_element(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = image_scraper.img_srcset(PAGE_URL, html.fromstring(SRCSET_HTML))
+    assert result == [
+        "https://example.com/dir/large.jpg",
+        "https://example.com/dir/dpr-2x.jpg",
+        "https://example.com/dir/same-big.jpg",
+        "https://example.com/dir/real-900.jpg",
+        "https://example.com/dir/pic-2x.webp",
+    ]
+
+
+def test_img_srcset_returns_nothing_for_a_page_without_srcset() -> None:
+    assert image_scraper.img_srcset(PAGE_URL, html.fromstring("<html><body><img src='a.jpg'></body></html>")) == []
+
+
+def test_img_srcset_resolves_urls_against_the_base() -> None:
+    page = '<html><head><base href="https://cdn.example.net/x/"></head><body><img srcset="a.jpg 1x, b.jpg 2x"></body></html>'
+    assert image_scraper.img_srcset(PAGE_URL, html.fromstring(page)) == ["https://cdn.example.net/x/b.jpg"]
+
+
+def test_img_srcset_skips_unusable_candidates() -> None:
+    page = '<html><body><img srcset="data:image/gif;base64,AAAA 1x"><img srcset="  "><img srcset="ok.jpg 1x"></body></html>'
+    assert image_scraper.img_srcset(PAGE_URL, html.fromstring(page)) == ["https://example.com/dir/ok.jpg"]
+
+
+def test_sur_deep_imgthread_collects_srcset_and_drops_the_smaller_src_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同じ写真の小さい版(src)と最大版(srcset)が、重複して並ばない。"""
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(SRCSET_HTML))
+    result = image_scraper.SurDeep_imgthread(PAGE_URL)
+
+    base = "https://example.com/dir/"
+    assert f"{base}large.jpg" in result
+    assert f"{base}small.jpg" not in result  # src の小さい版は、最大版に置き換わる
+    assert f"{base}dpr.jpg" not in result
+    assert f"{base}placeholder.gif" not in result  # data-srcset の本物がある場合、プレースホルダーの src は除く
+    assert f"{base}real-900.jpg" in result
+    assert f"{base}pic-2x.webp" in result
+    assert f"{base}nosrcset.jpg" in result  # srcset のない画像の src は、そのまま残る
+
+
+def test_src_is_kept_when_it_is_the_largest_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = '<html><body><img src="big.jpg" srcset="small.jpg 400w, big.jpg 1600w"></body></html>'
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/big.jpg"]
+
+
+def test_same_src_used_by_an_image_without_srcset_is_still_dropped_documented_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """既知の制限: 同じ URL を、srcset のない別の <img> も使っている場合も、その URL は除かれる(まれなため許容)。"""
+    page = '<html><body><img src="a.jpg" srcset="a.jpg 1x, a-big.jpg 2x"><img src="a.jpg"></body></html>'
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/a-big.jpg"]
+
+
+def test_srcset_count_is_in_the_log(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(SRCSET_HTML))
+    with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
+        image_scraper.SurDeep_imgthread(PAGE_URL)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("srcset=5" in message for message in messages)
+    assert any("dropped" in message and "smaller" in message for message in messages)
+
+
+def test_srcset_svg_is_excluded_like_other_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = '<html><body><img srcset="logo.svg 1x, logo-2x.svg 2x"><img srcset="p.jpg 1x"></body></html>'
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/p.jpg"]
+    assert "https://example.com/dir/logo-2x.svg" in image_scraper.SurDeep_imgthread(PAGE_URL, include_svg=True)
 
 
 def test_logs_do_not_contain_url_query_strings(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -587,3 +677,71 @@ def test_sur_deep_imgthread_collects_lazy_images_as_absolute_urls(monkeypatch: p
     assert result.count("https://example.com/lazy/a.jpg") == 1
     assert "https://example.com/dir/b.jpg" in result
     assert not [item for item in result if item.startswith("/") or not item.startswith("http")]  # 相対URLが残らない
+
+
+# --- SVG と、取得できないスキーム(#38) ---
+
+SVG_HTML = """
+<html><body>
+  <img src="/static/logo.svg">
+  <img src="/static/icon.SVG?v=2">
+  <img src="photo1.jpg">
+  <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="photo2.jpg">
+  <a href="/files/diagram.svg"><img src="thumb.png"></a>
+  <img src="data:image/svg+xml,%3Csvg%3E%3C/svg%3E">
+</body></html>
+"""
+
+    # 並びは、抽出方法の順(img[src]、a/img、data-src)。data-src の photo2.jpg は最後になる
+PHOTOS = ["https://example.com/dir/photo1.jpg", "https://example.com/dir/thumb.png", "https://example.com/dir/photo2.jpg"]
+
+
+def _svg_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(SVG_HTML))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+
+def test_svg_is_excluded_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    _svg_page(monkeypatch)
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == PHOTOS
+
+
+def test_svg_is_kept_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    _svg_page(monkeypatch)
+    result = image_scraper.SurDeep_imgthread(PAGE_URL, include_svg=True)
+    assert "https://example.com/static/logo.svg" in result
+    assert "https://example.com/static/icon.SVG?v=2" in result
+    assert set(PHOTOS) <= set(result)
+
+
+def test_data_and_other_unfetchable_urls_are_never_collected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """data: のプレースホルダーは、include_svg に関わらず結果に入らない(requests で取得できないため)。"""
+    _svg_page(monkeypatch)
+    for include_svg in (False, True):
+        result = image_scraper.SurDeep_imgthread(PAGE_URL, include_svg=include_svg)
+        assert not [item for item in result if not item.startswith(("http://", "https://"))]
+
+
+def test_img_webs_srclist_excludes_svg_by_default_and_can_keep_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _svg_page(monkeypatch)
+    default = image_scraper.img_webS_srcList([PAGE_URL])
+    assert not [item for item in default if item.lower().split("?")[0].endswith(".svg")]
+    assert "https://example.com/dir/photo1.jpg" in default
+
+    kept = image_scraper.img_webS_srcList([PAGE_URL], include_svg=True)
+    assert "https://example.com/static/logo.svg" in kept
+
+
+def test_excluded_svg_count_is_logged(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    _svg_page(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
+        image_scraper.SurDeep_imgthread(PAGE_URL)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("excluded 2 SVG" in message for message in messages)  # logo.svg と icon.SVG(a href の diagram.svg は拡張子判定で別)
+
+
+def test_no_svg_log_when_nothing_is_excluded(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
+        image_scraper.SurDeep_imgthread(PAGE_URL)
+    assert not any("SVG" in r.getMessage() for r in caplog.records)
