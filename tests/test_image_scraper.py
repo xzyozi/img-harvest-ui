@@ -5,9 +5,22 @@ from lxml import etree, html
 import pytest
 import requests
 
-from scraper import image_scraper
+from scraper import http_client, image_scraper
 
 PAGE_URL = "https://example.com/dir/page.html"
+
+
+class _FakeHttpResponse:
+    """requests.Response の代わり。リダイレクト後の URL を url で指定する。"""
+
+    status_code = 200
+
+    def __init__(self, content: bytes, url: str) -> None:
+        self.content = content
+        self.url = url
+
+    def raise_for_status(self) -> None:
+        return None
 
 PAGE_HTML = """
 <html><body>
@@ -284,3 +297,111 @@ def test_img_webs_srclist_returns_empty_list_when_page_has_no_images(monkeypatch
     monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
 
     assert image_scraper.img_webS_srcList(["https://a.example.com/"]) == []
+
+
+# --- 基準URL: リダイレクト後のURLと <base href>(#16) ---
+
+REQUESTED_URL = "http://example.com/gallery"
+FINAL_URL = "https://example.com/gallery/"  # http->https と末尾 / の付与を伴うリダイレクト後
+
+RELATIVE_HTML = """
+<html><body>
+  <img src="./a.jpg">
+  <p><img src="../p.png"></p>
+  <a href="./big.jpg"><img src="thumb.gif"></a>
+</body></html>
+"""
+
+
+def _tree(text: str, base_url: str | None = None) -> html.HtmlElement:
+    return html.fromstring(text.encode(), base_url=base_url)
+
+
+@pytest.mark.parametrize(
+    ("func", "expected"),
+    [
+        (image_scraper.img_web_surfaceList, ["a.jpg", "p.png", "thumb.gif"]),
+        (image_scraper.img_web_AHREFsrc, ["big.jpg"]),
+        (image_scraper.img_web_Aimgsrc, ["thumb.gif"]),
+        (image_scraper.web_P_imgsrc, ["p.png"]),
+    ],
+)
+def test_extractors_resolve_against_tree_base_url_not_requested_url(
+    func: Callable[[str, html.HtmlElement | None], list[str]], expected: list[str]
+) -> None:
+    result = func(REQUESTED_URL, _tree(RELATIVE_HTML, base_url=FINAL_URL))
+    # "../p.png" はリダイレクト後の /gallery/ から1つ上(ルート)で解決される
+    resolved = {
+        "a.jpg": "https://example.com/gallery/a.jpg",
+        "p.png": "https://example.com/p.png",
+        "thumb.gif": "https://example.com/gallery/thumb.gif",
+        "big.jpg": "https://example.com/gallery/big.jpg",
+    }
+    assert result == [resolved[name] for name in expected]
+
+
+def test_extractor_falls_back_to_given_url_when_tree_has_no_base_url() -> None:
+    result = image_scraper.img_web_surfaceList("https://example.com/dir/page.html", _tree(RELATIVE_HTML))
+    assert result[0] == "https://example.com/dir/a.jpg"
+
+
+def test_sur_deep_imgthread_uses_redirected_url_from_fetch_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """fetch_tree から SurDeep_imgthread まで通しで、リダイレクト後の URL が基準になる。"""
+    response = _FakeHttpResponse(RELATIVE_HTML.encode(), url=FINAL_URL)
+    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: response)
+
+    assert image_scraper.SurDeep_imgthread(REQUESTED_URL) == [
+        "https://example.com/gallery/a.jpg",
+        "https://example.com/p.png",
+        "https://example.com/gallery/thumb.gif",
+        "https://example.com/gallery/big.jpg",
+    ]
+
+
+def test_img_webs_srclist_uses_redirected_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: _tree(RELATIVE_HTML, base_url=FINAL_URL))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert image_scraper.img_webS_srcList([REQUESTED_URL]) == [
+        "https://example.com/gallery/a.jpg",
+        "https://example.com/p.png",
+        "https://example.com/gallery/thumb.gif",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("base_href", "expected"),
+    [
+        ("/assets/", "https://example.com/assets/x.jpg"),  # ルート相対
+        ("img/", "https://example.com/gallery/img/x.jpg"),  # 相対は基準 URL を基準にする
+        ("https://cdn.example.net/pics/", "https://cdn.example.net/pics/x.jpg"),  # 絶対
+        ("//cdn.example.net/pics/", "https://cdn.example.net/pics/x.jpg"),  # プロトコル相対
+    ],
+)
+def test_base_href_is_applied(base_href: str, expected: str) -> None:
+    page = f'<html><head><base href="{base_href}"></head><body><img src="x.jpg"></body></html>'
+    assert image_scraper.img_web_surfaceList(REQUESTED_URL, _tree(page, base_url=FINAL_URL)) == [expected]
+
+
+def test_base_href_applies_when_tree_has_no_base_url() -> None:
+    page = '<html><head><base href="/assets/"></head><body><img src="x.jpg"></body></html>'
+    assert image_scraper.img_web_surfaceList("https://example.com/dir/page.html", _tree(page)) == [
+        "https://example.com/assets/x.jpg"
+    ]
+
+
+def test_blank_base_href_is_ignored_and_first_non_blank_wins() -> None:
+    page = (
+        '<html><head><base href="  "><base href="/first/"><base href="/second/"></head>'
+        '<body><img src="x.jpg"></body></html>'
+    )
+    assert image_scraper.img_web_surfaceList(REQUESTED_URL, _tree(page, base_url=FINAL_URL)) == [
+        "https://example.com/first/x.jpg"
+    ]
+
+
+def test_absolute_src_is_not_affected_by_base_href() -> None:
+    page = '<html><head><base href="/assets/"></head><body><img src="https://other.example.org/y.jpg"></body></html>'
+    assert image_scraper.img_web_surfaceList(REQUESTED_URL, _tree(page, base_url=FINAL_URL)) == [
+        "https://other.example.org/y.jpg"
+    ]

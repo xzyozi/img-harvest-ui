@@ -25,10 +25,14 @@ _robots_lock = threading.Lock()
 
 
 def fetch_tree(url: str, timeout: float = DEFAULT_TIMEOUT) -> html.HtmlElement:
-    """url を取得し、lxml の要素ツリーを返す。4xx/5xx は HTTPError を送出する。"""
+    """url を取得し、lxml の要素ツリーを返す。4xx/5xx は HTTPError を送出する。
+
+    返す tree の base_url には、リダイレクト後の URL(response.url)を設定する。
+    相対 URL はこの URL を基準に解決する。
+    """
     response = _session.get(url, timeout=timeout)
     response.raise_for_status()
-    return html.fromstring(response.content)
+    return html.fromstring(response.content, base_url=response.url)
 
 
 def fetch_bytes(url: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:

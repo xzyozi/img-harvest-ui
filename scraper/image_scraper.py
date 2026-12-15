@@ -7,6 +7,7 @@ XPath の '//' は全階層を対象にするため、1回の評価で足りる�
 import logging
 import threading
 import time
+from urllib.parse import urljoin
 
 from lxml import etree, html
 import requests
@@ -38,12 +39,30 @@ def _resolve_all(base_url: str, srcs: list[str]) -> list[str]:
     return [item for item in resolved if item is not None]
 
 
+def _base_of(url: str, tree: html.HtmlElement) -> str:
+    """相対URLを解決するときの基準URLを返す。
+
+    優先順位: `<base href>`(tree の基準URLを基準に解決) > tree の基準URL(リダイレクト後のURL) > 引数 url。
+    tree の基準URLは fetch_tree が設定する。設定されていない tree では、引数 url を使う。
+    """
+    page_url = tree.base_url or url
+    for href in tree.xpath("//base/@href"):
+        if href.strip():
+            return urljoin(page_url, href.strip())
+    return page_url
+
+
+def _resolve_xpath(url: str, tree: html.HtmlElement, expr: str) -> list[str]:
+    """tree から expr の属性値を集め、基準URLで絶対URLにする。"""
+    return _resolve_all(_base_of(url, tree), tree.xpath(expr))
+
+
 def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     """`//img/@src` を絶対URLで返す。"""
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
+        img_tags.extend(_resolve_xpath(url, tree, "//img/@src"))
     except Exception:
         logger.warning("img_web_surfaceList failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -65,11 +84,11 @@ def img_webS_srcList(urls: list[str]) -> list[str]:
             errors.append(exc)
         else:
             try:
-                img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
+                img_tags.extend(_resolve_xpath(url, tree, "//img/@src"))
             except Exception:
                 logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
             try:
-                img_tags.extend(_resolve_all(url, tree.xpath("a/img/@src")))
+                img_tags.extend(_resolve_xpath(url, tree, "a/img/@src"))
             except Exception:
                 logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
 
@@ -90,7 +109,7 @@ def deepHTML_img(url: str) -> list[str]:
     try:
         for href in tree.xpath("//a/@href"):
             # 連続取得: robots.txt を確認し、リンク先ごとに待機する
-            link = resolve_img_url(url, href)
+            link = resolve_img_url(_base_of(url, tree), href)
             if link is None or not is_allowed_by_robots(link):
                 continue
             time.sleep(PAGE_INTERVAL_SEC)
@@ -107,7 +126,7 @@ def img_web_AHREFsrc(url: str, tree: html.HtmlElement | None = None) -> list[str
     a_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        a_tags.extend(_resolve_all(url, tree.xpath("//a/@href")))
+        a_tags.extend(_resolve_xpath(url, tree, "//a/@href"))
     except Exception:
         logger.warning("img_web_AHREFsrc failed: %s", url, exc_info=True)
 
@@ -123,7 +142,7 @@ def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        img_tags.extend(_resolve_all(url, tree.xpath("//p/img/@src")))
+        img_tags.extend(_resolve_xpath(url, tree, "//p/img/@src"))
     except Exception:
         logger.warning("web_P_imgsrc failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -150,7 +169,7 @@ def img_web_Aimgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        img_tags.extend(_resolve_all(url, tree.xpath("//a/img/@src")))
+        img_tags.extend(_resolve_xpath(url, tree, "//a/img/@src"))
     except Exception:
         logger.warning("img_web_Aimgsrc failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
