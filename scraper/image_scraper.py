@@ -124,16 +124,11 @@ def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
 
 
 def detaSlider(url: str, tree: html.HtmlElement | None = None) -> list[str]:
-    """`//img/@data-src` を返す。
-
-    既知の制限: 他の関数と異なり、相対URLを絶対化しない(旧 image_scraper.py の挙動を維持)。
-    """
+    """`//img/@data-src`(遅延読み込みの画像)を絶対URLで返す。"""
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for src in tree.xpath("//img/@data-src"):
-            if src.strip():  # 空の data-src は除く(値そのものは変えない)
-                img_tags.append(src)
+        img_tags.extend(_resolve_xpath(url, tree, "//img/@data-src"))
     except Exception:
         logger.warning("detaSlider failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
