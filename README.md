@@ -35,8 +35,8 @@ node .github/scripts/validateMermaidMarkdown.mjs --all
 | 契約なし・ソースコードあり(派生プロジェクト)     | 設定漏れとして失敗する |
 | 契約なし・ソースコードなし(このテンプレート自体) | 警告のみで成功する     |
 
+このリポジトリの契約は `.github/ci.sh` です。検証は重複して実行せず、専用のワークフロー(`ci-python.yml`: ruff・mypy・pytest、`validate-docs.yml`、`validate-mermaid.yml`)が行います。
+
 ソースコードの判定では、`.github/`、`docs/`、`templates/`、`tests/` を除きます。リポジトリ変数 `CI_REQUIRE_CONTRACT` を `true` にすると契約なしを常に失敗にし、`false` にすると常に警告のみにします。コピーして使う場合は、設定の変更は不要です。
 
 文書検証の対象は `docs/**/*.md` とルート `README.md` です。文書検証のスクリプトまたはワークフローが変更された場合も起動します。Mermaid検証は同じ文書範囲を対象にし、検証スクリプトと関連ワークフローの変更でも起動します。
-
-TypeScriptプロジェクトでは `package.json` と `package-lock.json` を必ずコミットし、CIは `npm ci` だけを使用します。lockfileがない場合はCIを失敗させます。

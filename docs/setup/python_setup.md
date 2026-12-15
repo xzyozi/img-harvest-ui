@@ -104,5 +104,5 @@ uv add --dev pytest-mock
 
 - ルートディレクトリに `pyproject.toml` が配置されている場合、`.github/workflows/ci-python.yml` が自動的に有効化されます。
 - `push` および `pull_request` イベント（対象ブランチ: `main`, `develop`）時に、上記の 4 ステップが自動検証されます。
-- `pyproject.toml` が存在しない環境（TypeScript 専用リポジトリ等）では、Python 関連ステップが自動的にスキップされ、不要なエラーは発生しません。
+- `pyproject.toml` が存在しない環境では、Python 関連ステップが自動的にスキップされ、不要なエラーは発生しません。
 - 初期状態でテストが 0 件の場合でも、CI が失敗しないよう安全制御が組み込まれています。
