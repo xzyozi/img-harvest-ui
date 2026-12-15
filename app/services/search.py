@@ -2,7 +2,10 @@
 
 from urllib.parse import urlparse
 
+from PIL import Image, UnidentifiedImageError
 import requests
+
+from scraper.http_client import FetchError
 
 
 def validate_search_url(text: str) -> str | None:
@@ -23,4 +26,12 @@ def describe_error(exc: Exception) -> str:
         return f"サーバーがエラーを返しました(HTTP {status})。" if status else "サーバーがエラーを返しました。"
     if isinstance(exc, requests.ConnectionError):
         return "サーバーに接続できませんでした。"
+    if isinstance(exc, FetchError):
+        return (
+            f"{exc}。"  # 応答の問題(サイズ超過、HTML ではない、本文が空、robots.txt)。メッセージは日本語で作られている
+        )
+    if isinstance(exc, Image.DecompressionBombError):
+        return "画像が大きすぎるため、読み込みを中止しました。"
+    if isinstance(exc, UnidentifiedImageError):
+        return "画像として読み込めませんでした(形式を判別できません)。"
     return f"{type(exc).__name__}: {exc}"

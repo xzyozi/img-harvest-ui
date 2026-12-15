@@ -1,26 +1,27 @@
 from collections.abc import Callable, Mapping
 import logging
 
-from lxml import etree, html
+from lxml import html
 import pytest
 import requests
 
+from conftest import FakeResponse
 from scraper import http_client, image_scraper
+from scraper.http_client import DisallowedByRobotsError, EmptyResponseError
 
 PAGE_URL = "https://example.com/dir/page.html"
 
 
-class _FakeHttpResponse:
-    """requests.Response の代わり。リダイレクト後の URL を url で指定する。"""
+@pytest.fixture(autouse=True)
+def _robots_allow_all_without_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """既定では robots.txt を許可・待機指定なしとする。robots のテストは個別に上書きする。"""
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: True)
+    monkeypatch.setattr(image_scraper, "crawl_delay_for", lambda url: None)
 
-    status_code = 200
 
-    def __init__(self, content: bytes, url: str) -> None:
-        self.content = content
-        self.url = url
+def _interval() -> float:
+    return http_client.get_config().page_interval_sec
 
-    def raise_for_status(self) -> None:
-        return None
 
 PAGE_HTML = """
 <html><body>
@@ -138,7 +139,7 @@ def test_img_webs_srclist_merges_pages_and_waits_between_pages(monkeypatch: pyte
         "https://b.example.com/2.jpg",
         "https://b.example.com/3.jpg",
     ]
-    assert sleeps == [image_scraper.PAGE_INTERVAL_SEC]  # 2ページなら、ページ間の1回だけ(最後のページの後は待たない)
+    assert sleeps == [_interval()]  # 2ページなら、ページ間の1回だけ(最後のページの後は待たない)
 
 
 def test_img_webs_srclist_waits_between_fetches_but_not_before_first_or_after_last(
@@ -262,7 +263,7 @@ def _http_error(status: int) -> requests.HTTPError:
         _http_error(503),
         requests.Timeout("timeout"),
         requests.ConnectionError("down"),
-        etree.ParserError("Document is empty"),
+        EmptyResponseError("応答の本文が空です"),
     ],
     ids=["404", "503", "timeout", "connection", "empty-body"],
 )
@@ -323,6 +324,118 @@ def test_img_webs_srclist_returns_empty_list_when_page_has_no_images(monkeypatch
     assert image_scraper.img_webS_srcList(["https://a.example.com/"]) == []
 
 
+# --- robots.txt と待機(#10) ---
+
+
+def _two_pages(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    pages = {
+        "https://a.example.com/": '<html><body><img src="1.jpg"></body></html>',
+        "https://b.example.com/": '<html><body><img src="2.jpg"></body></html>',
+    }
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(pages[url]))
+    return list(pages)
+
+
+def test_img_webs_srclist_skips_urls_disallowed_by_robots(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    urls = _two_pages(monkeypatch)
+    fetched: list[str] = []
+
+    def recording_fetch(url: str) -> html.HtmlElement:
+        fetched.append(url)
+        return html.fromstring("<html></html>")
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", recording_fetch)
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: "b.example.com" not in url)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    with caplog.at_level(logging.WARNING, logger="scraper.image_scraper"):
+        image_scraper.img_webS_srcList(urls)
+
+    assert fetched == ["https://a.example.com/"]  # 許可されていない URL は取得しない
+    assert any("robots.txt" in record.getMessage() and "b.example.com" in record.getMessage() for record in caplog.records)
+
+
+def test_img_webs_srclist_raises_when_every_url_is_disallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls = _two_pages(monkeypatch)
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: False)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    with pytest.raises(DisallowedByRobotsError):
+        image_scraper.img_webS_srcList(urls)
+
+
+def test_img_webs_srclist_keeps_other_results_when_some_urls_are_disallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls = _two_pages(monkeypatch)
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: "a.example.com" in url)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert image_scraper.img_webS_srcList(urls) == ["https://a.example.com/1.jpg"]
+
+
+@pytest.mark.parametrize(
+    ("configured", "crawl_delay", "expected"),
+    [
+        (1.0, None, 1.0),  # Crawl-delay の指定なし: 設定の間隔
+        (1.0, 5.0, 5.0),  # Crawl-delay が大きい: そちらを使う
+        (3.0, 2.0, 3.0),  # 設定の間隔が大きい: そちらを使う
+        (0.0, None, 0.0),  # 間隔 0 の設定を許す
+    ],
+)
+def test_wait_uses_larger_of_configured_interval_and_crawl_delay(
+    monkeypatch: pytest.MonkeyPatch, configured: float, crawl_delay: float | None, expected: float
+) -> None:
+    http_client.configure(http_client.HttpConfig(page_interval_sec=configured))
+    urls = _two_pages(monkeypatch)
+    monkeypatch.setattr(image_scraper, "crawl_delay_for", lambda url: crawl_delay)
+    sleeps: list[float] = []
+    monkeypatch.setattr(image_scraper.time, "sleep", sleeps.append)
+
+    image_scraper.img_webS_srcList(urls)
+    assert sleeps == [expected]
+
+
+def test_img_webs_srclist_does_not_fetch_robots_for_single_page_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """利用者が指定した1ページの検索(SurDeep_imgthread)では、robots.txt を確認しない。"""
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: pytest.fail("robots を確認してはいけない"))
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL)
+
+
+# --- ログ(#10) ---
+
+
+def test_sur_deep_imgthread_logs_counts_per_extractor_for_coverage_checks(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
+        image_scraper.SurDeep_imgthread(PAGE_URL)
+
+    message = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("SurDeep_imgthread"))
+    assert "image URLs (img=4 a_href=2 a_img=1 p_img=1 data_src=1)" in message
+
+
+def test_sur_deep_imgthread_logs_img_element_count_when_nothing_found(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring("<html><body><img srcset='a.jpg 1x'></body></html>"))
+    with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
+        assert image_scraper.SurDeep_imgthread(PAGE_URL) == []
+    assert any("no images found" in r.getMessage() and "1 <img>" in r.getMessage() for r in caplog.records)
+
+
+def test_logs_do_not_contain_url_query_strings(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    with caplog.at_level(logging.DEBUG, logger="scraper"):
+        image_scraper.SurDeep_imgthread(PAGE_URL + "?token=SECRET")
+        monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+        image_scraper.img_webS_srcList([PAGE_URL + "?token=SECRET", "https://b.example.com/?sig=SECRET"])
+    assert caplog.records
+    assert all("SECRET" not in record.getMessage() for record in caplog.records)
+
+
 # --- 基準URL: リダイレクト後のURLと <base href>(#16) ---
 
 REQUESTED_URL = "http://example.com/gallery"
@@ -371,8 +484,8 @@ def test_extractor_falls_back_to_given_url_when_tree_has_no_base_url() -> None:
 
 def test_sur_deep_imgthread_uses_redirected_url_from_fetch_tree(monkeypatch: pytest.MonkeyPatch) -> None:
     """fetch_tree から SurDeep_imgthread まで通しで、リダイレクト後の URL が基準になる。"""
-    response = _FakeHttpResponse(RELATIVE_HTML.encode(), url=FINAL_URL)
-    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: response)
+    response = FakeResponse(content=RELATIVE_HTML, url=FINAL_URL)
+    monkeypatch.setattr(http_client, "_get", lambda url, headers=None: response)
 
     assert image_scraper.SurDeep_imgthread(REQUESTED_URL) == [
         "https://example.com/gallery/a.jpg",

@@ -2,6 +2,9 @@
 
 XPath の '//' は全階層を対象にするため、1回の評価で足りる。
 1ページの取得とパースは SurDeep_imgthread が1回だけ行い、各関数へ共有する。
+
+robots.txt の確認は、複数ページを自動で連続取得する img_webS_srcList だけで行う。
+利用者が URL を指定して1ページを開く SurDeep_imgthread と画像の表示では、ブラウザと同じ扱いで確認しない。
 """
 
 import logging
@@ -9,18 +12,24 @@ import threading
 import time
 from urllib.parse import urljoin
 
-from lxml import etree, html
+from lxml import html
 import requests
 
-from scraper.http_client import fetch_tree
+from scraper.http_client import (
+    DisallowedByRobotsError,
+    FetchError,
+    crawl_delay_for,
+    fetch_tree,
+    get_config,
+    is_allowed_by_robots,
+    safe_url,
+)
 from scraper.url_resolve import is_image_url, resolve_img_url
 
 logger = logging.getLogger(__name__)
 
-PAGE_INTERVAL_SEC = 1  # 複数ページの連続取得時の待機秒数
-
-# ページ取得の失敗として扱う例外。ParserError は、本文が空のときに lxml が送出する
-_FETCH_ERRORS = (requests.RequestException, etree.ParserError)
+# ページ取得の失敗として扱う例外(通信の失敗と、応答を利用できない場合)
+_FETCH_ERRORS = (requests.RequestException, FetchError)
 
 
 def _tree_of(url: str, tree: html.HtmlElement | None = None) -> html.HtmlElement:
@@ -64,32 +73,56 @@ def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[
     try:
         img_tags.extend(_resolve_xpath(url, tree, "//img/@src"))
     except Exception:
-        logger.warning("img_web_surfaceList failed: %s", url, exc_info=True)
+        logger.warning("img_web_surfaceList failed: %s", safe_url(url), exc_info=True)
     return _dedupe(img_tags)
 
 
-def img_webS_srcList(urls: list[str]) -> list[str]:
-    """複数URLに対する `//img/@src` を統合して返す。2件目以降の取得の前に待機する。
+def _wait_before(url: str) -> float:
+    """url を取得する前に待つ秒数。設定の間隔と、robots.txt の Crawl-delay の大きい方。"""
+    return max(get_config().page_interval_sec, crawl_delay_for(url) or 0.0)
 
-    取得に失敗した URL は、ログに残して飛ばす。
-    ただし、すべての URL が失敗した場合は、最初のエラーを送出する(0件との区別のため)。
+
+def img_webS_srcList(urls: list[str]) -> list[str]:
+    """複数URLに対する `//img/@src` を統合して返す。
+
+    - 自動で連続取得するため、robots.txt で許可されていない URL は取得せず、ログに残して飛ばす
+    - 2件目以降の取得の前に待機する(設定の間隔と Crawl-delay の大きい方)。最後のページの後は待たない
+    - 取得に失敗した URL は、ログに残して飛ばす
+    - すべての URL が取得できなかった場合は、最初のエラーを送出する(0件との区別のため)
     """
     img_tags: list[str] = []
     errors: list[Exception] = []
+    started = time.perf_counter()
     for index, url in enumerate(urls):
+        if not is_allowed_by_robots(url):
+            logger.warning("img_webS_srcList: skipped by robots.txt: %s", safe_url(url))
+            errors.append(DisallowedByRobotsError(f"robots.txt により取得が許可されていません: {safe_url(url)}"))
+            continue
         if index > 0:
-            time.sleep(PAGE_INTERVAL_SEC)  # ページ間の待機(複数ページの連続取得用)。最後のページの後は待たない
+            wait = _wait_before(url)
+            logger.debug("img_webS_srcList: waiting %.1fs before %s", wait, safe_url(url))
+            time.sleep(wait)  # ページ間の待機(複数ページの連続取得用)
         try:
             tree = fetch_tree(url)
         except _FETCH_ERRORS as exc:
-            logger.warning("img_webS_srcList: skipped %s (%s: %s)", url, type(exc).__name__, exc)
+            logger.warning("img_webS_srcList: skipped %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
             errors.append(exc)
         else:
             try:
-                img_tags.extend(_resolve_xpath(url, tree, "//img/@src"))
+                found = _resolve_xpath(url, tree, "//img/@src")
             except Exception:
-                logger.warning("img_webS_srcList failed: %s", url, exc_info=True)
+                logger.warning("img_webS_srcList failed: %s", safe_url(url), exc_info=True)
+            else:
+                logger.debug("img_webS_srcList: %d images from %s", len(found), safe_url(url))
+                img_tags.extend(found)
 
+    logger.info(
+        "img_webS_srcList: %d pages (%d skipped), %d image URLs, %.0fms",
+        len(urls),
+        len(errors),
+        len(set(img_tags)),
+        (time.perf_counter() - started) * 1000,
+    )
     if urls and len(errors) == len(urls):
         raise errors[0]
     return _dedupe(img_tags)
@@ -103,7 +136,7 @@ def img_web_AHREFsrc(url: str, tree: html.HtmlElement | None = None) -> list[str
     try:
         a_tags.extend(_resolve_xpath(url, tree, "//a/@href"))
     except Exception:
-        logger.warning("img_web_AHREFsrc failed: %s", url, exc_info=True)
+        logger.warning("img_web_AHREFsrc failed: %s", safe_url(url), exc_info=True)
 
     for href in a_tags:
         # クエリ付き(a.jpg?w=800)・大文字(a.JPG)も画像として判定する
@@ -119,7 +152,7 @@ def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     try:
         img_tags.extend(_resolve_xpath(url, tree, "//p/img/@src"))
     except Exception:
-        logger.warning("web_P_imgsrc failed: %s", url, exc_info=True)
+        logger.warning("web_P_imgsrc failed: %s", safe_url(url), exc_info=True)
     return _dedupe(img_tags)
 
 
@@ -130,7 +163,7 @@ def detaSlider(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     try:
         img_tags.extend(_resolve_xpath(url, tree, "//img/@data-src"))
     except Exception:
-        logger.warning("detaSlider failed: %s", url, exc_info=True)
+        logger.warning("detaSlider failed: %s", safe_url(url), exc_info=True)
     return _dedupe(img_tags)
 
 
@@ -141,7 +174,7 @@ def img_web_Aimgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]
     try:
         img_tags.extend(_resolve_xpath(url, tree, "//a/img/@src"))
     except Exception:
-        logger.warning("img_web_Aimgsrc failed: %s", url, exc_info=True)
+        logger.warning("img_web_Aimgsrc failed: %s", safe_url(url), exc_info=True)
     return _dedupe(img_tags)
 
 
@@ -154,6 +187,7 @@ def SurDeep_imgthread(url: str) -> list[str]:
     slide_list: list[str] = []
 
     # ページの取得とパースは1回だけ行い、各スクレイピング関数へ共有する
+    started = time.perf_counter()
     tree = fetch_tree(url)
 
     # 結果リストは順序を固定して結合する(スレッドの完了順に依存させない)
@@ -170,4 +204,19 @@ def SurDeep_imgthread(url: str) -> list[str]:
     for thread in threads:
         thread.join()
 
-    return _dedupe(img_surfacelist + a_href_imglist + a_img_srclist + p_img_list + slide_list)
+    merged = _dedupe(img_surfacelist + a_href_imglist + a_img_srclist + p_img_list + slide_list)
+    # 取りこぼしの調査用に、抽出方法ごとの件数を出す(#21)
+    logger.info(
+        "SurDeep_imgthread: %s -> %d image URLs (img=%d a_href=%d a_img=%d p_img=%d data_src=%d) %.0fms",
+        safe_url(url),
+        len(merged),
+        len(img_surfacelist),
+        len(a_href_imglist),
+        len(a_img_srclist),
+        len(p_img_list),
+        len(slide_list),
+        (time.perf_counter() - started) * 1000,
+    )
+    if not merged:
+        logger.info("SurDeep_imgthread: no images found. page has %d <img> elements", len(tree.xpath("//img")))
+    return merged

@@ -1,66 +1,289 @@
 """HTTP 取得とHTMLパース。GUI に依存しない。
 
-- User-Agent を指定した Session を共有する
-- タイムアウトとステータス確認を必ず行う
-- 連続取得用に robots.txt の確認関数を提供する
+- 通信設定は HttpConfig で与える(configure)。何も設定しなくても既定値で動く
+- スレッドごとに requests.Session を持つ(Session のスレッド安全性は保証されないため)
+- ページ取得は、タイムアウト・応答サイズの上限・Content-Type を確認する
+- robots.txt は RFC 9309 に従う(4xx は全許可、5xx と接続不能は全拒否)。結果は TTL 付きでキャッシュする
+- 取得結果を利用できない場合は FetchError の子クラスを送出する(通信自体の失敗は requests の例外)
 """
 
+from dataclasses import dataclass
+import logging
 import threading
-from urllib.parse import urlparse
+import time
+from urllib.parse import urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
-from lxml import html
+from lxml import etree, html
 import requests
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-)
-DEFAULT_TIMEOUT = 10  # 秒
+logger = logging.getLogger(__name__)
 
-_session = requests.Session()
-_session.headers.update({"User-Agent": USER_AGENT})
+# robots.txt の User-agent 照合に使う製品名。User-Agent ヘッダーの全文とは別に持つ
+# (RobotFileParser は "/" より前の部分で照合するため、"Mozilla/5.0 ..." のままだと "mozilla" になる)
+PRODUCT_TOKEN = "img-harvest-ui"
+DEFAULT_USER_AGENT = f"Mozilla/5.0 (compatible; {PRODUCT_TOKEN}/0.1; +https://github.com/xzyozi/img-harvest-ui)"
 
-_robots_cache: dict[str, RobotFileParser] = {}
+_MB = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class HttpConfig:
+    """通信の設定。既定値は INI の既定値(app.storage.settings)と一致させる。"""
+
+    user_agent: str = DEFAULT_USER_AGENT
+    connect_timeout: float = 10.0  # 秒
+    read_timeout: float = 30.0  # 秒(応答のデータが届かない時間の上限)
+    max_page_bytes: int = 10 * _MB  # ページ(HTML)の応答サイズの上限
+    max_image_bytes: int = 30 * _MB  # 画像の応答サイズの上限
+    page_interval_sec: float = 1.0  # 複数ページを連続取得するときの待機秒数
+    send_referer: bool = True  # 画像取得時に、収集元ページを Referer に付ける
+
+
+class FetchError(Exception):
+    """通信は成功したが、応答を利用できない。"""
+
+
+class ResponseTooLargeError(FetchError):
+    """応答が、設定した上限サイズを超えた。"""
+
+
+class UnexpectedContentTypeError(FetchError):
+    """HTML を期待したが、別の種類の応答だった。"""
+
+
+class EmptyResponseError(FetchError):
+    """応答の本文が空、または HTML として解釈できない。"""
+
+
+class DisallowedByRobotsError(FetchError):
+    """robots.txt により取得が許可されていない。"""
+
+
+_config = HttpConfig()
+_config_lock = threading.Lock()
+_local = threading.local()
+
+
+def configure(config: HttpConfig) -> None:
+    """通信設定を差し替える。以降の取得から有効になる。"""
+    global _config
+    with _config_lock:
+        _config = config
+    logger.info(
+        "http configured: timeout=(%s, %s)s page_max=%dMB image_max=%dMB interval=%ss referer=%s ua=%s",
+        config.connect_timeout,
+        config.read_timeout,
+        config.max_page_bytes // _MB,
+        config.max_image_bytes // _MB,
+        config.page_interval_sec,
+        config.send_referer,
+        config.user_agent,
+    )
+
+
+def get_config() -> HttpConfig:
+    return _config
+
+
+def safe_url(url: str) -> str:
+    """ログ用に、クエリとフラグメントを除いた URL を返す(署名付き URL のトークンなどを残さないため)。"""
+    parts = urlparse(url)
+    shown = urlunparse(parts._replace(query="", fragment=""))
+    return f"{shown}?..." if parts.query else shown
+
+
+def _session() -> requests.Session:
+    session: requests.Session | None = getattr(_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _local.session = session
+    return session
+
+
+def _get(url: str, headers: dict[str, str] | None = None) -> requests.Response:
+    """GET する。本文は読まない(stream)。User-Agent とタイムアウトは設定から決める。"""
+    config = get_config()
+    merged = {"User-Agent": config.user_agent, **(headers or {})}
+    return _session().get(url, headers=merged, timeout=(config.connect_timeout, config.read_timeout), stream=True)
+
+
+def _read_body(response: requests.Response, max_bytes: int, *, truncate: bool = False) -> bytes:
+    """本文を読む。max_bytes を超えたら ResponseTooLargeError(truncate=True のときは超えた分を捨てる)。"""
+    declared = response.headers.get("Content-Length", "")
+    if not truncate and declared.isdigit() and int(declared) > max_bytes:
+        raise ResponseTooLargeError(f"応答が大きすぎます({int(declared) // 1024}KB。上限 {max_bytes // 1024}KB)")
+
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            if truncate:
+                chunks.append(chunk[: len(chunk) - (total - max_bytes)])
+                break
+            raise ResponseTooLargeError(f"応答が上限({max_bytes // 1024}KB)を超えました")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _check_html_content_type(response: requests.Response) -> None:
+    content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    # 未指定は許可する。text/* と *xml は HTML として扱う(誤った指定をするサイトがあるため、text/plain も通す)
+    if content_type and not (content_type.startswith("text/") or content_type.endswith("xml")):
+        raise UnexpectedContentTypeError(f"HTMLではない応答です(Content-Type: {content_type})")
+
+
+def fetch_tree(url: str) -> html.HtmlElement:
+    """url を取得し、lxml の要素ツリーを返す。
+
+    - 4xx/5xx は HTTPError、応答の問題は FetchError の子クラスを送出する
+    - 返す tree の base_url には、リダイレクト後の URL(response.url)を設定する。相対 URL はこの URL を基準に解決する
+    """
+    config = get_config()
+    started = time.perf_counter()
+    response = _get(url)
+    try:
+        response.raise_for_status()
+        _check_html_content_type(response)
+        body = _read_body(response, config.max_page_bytes)
+        final_url = response.url
+    finally:
+        response.close()
+
+    if not body.removeprefix(b"\xef\xbb\xbf").strip():  # BOM だけの応答も空として扱う
+        raise EmptyResponseError("応答の本文が空です")
+    try:
+        tree = html.fromstring(body, base_url=final_url)
+    except etree.ParserError as exc:
+        raise EmptyResponseError("応答をHTMLとして解釈できません") from exc
+
+    logger.debug(
+        "fetch_tree ok: %s status=%s bytes=%d %.0fms%s",
+        safe_url(url),
+        response.status_code,
+        len(body),
+        (time.perf_counter() - started) * 1000,
+        f" redirected_to={safe_url(final_url)}" if final_url != url else "",
+    )
+    return tree
+
+
+def fetch_bytes(url: str, referer: str | None = None) -> bytes:
+    """url の本文をバイト列で返す(画像取得用)。4xx/5xx は HTTPError、サイズ超過は ResponseTooLargeError。
+
+    referer が指定され、設定で許可されている場合は、Referer ヘッダーに付ける(ホットリンク対策のサイト向け)。
+    """
+    config = get_config()
+    headers = {"Referer": referer} if referer and config.send_referer else None
+    started = time.perf_counter()
+    response = _get(url, headers)
+    try:
+        response.raise_for_status()
+        body = _read_body(response, config.max_image_bytes)
+    finally:
+        response.close()
+
+    logger.debug(
+        "fetch_bytes ok: %s status=%s bytes=%d %.0fms referer=%s",
+        safe_url(url),
+        response.status_code,
+        len(body),
+        (time.perf_counter() - started) * 1000,
+        "yes" if headers else "no",
+    )
+    return body
+
+
+# --- robots.txt -----------------------------------------------------------------------------------------
+
+_ROBOTS_MAX_BYTES = 512 * 1024  # RFC 9309: 少なくとも 500KiB まで解釈する
+_ROBOTS_TTL_SEC = 3600.0
+_ROBOTS_FAILURE_TTL_SEC = 300.0  # 取得に失敗した結果は、短い期間だけ保持して再試行する
+_ROBOTS_MAX_ENTRIES = 256
+
+
+@dataclass
+class _RobotsEntry:
+    parser: RobotFileParser
+    expires_at: float
+
+
+_robots_cache: dict[str, _RobotsEntry] = {}
 _robots_lock = threading.Lock()
 
 
-def fetch_tree(url: str, timeout: float = DEFAULT_TIMEOUT) -> html.HtmlElement:
-    """url を取得し、lxml の要素ツリーを返す。4xx/5xx は HTTPError を送出する。
-
-    返す tree の base_url には、リダイレクト後の URL(response.url)を設定する。
-    相対 URL はこの URL を基準に解決する。
-    """
-    response = _session.get(url, timeout=timeout)
-    response.raise_for_status()
-    return html.fromstring(response.content, base_url=response.url)
+def _disallow_all() -> RobotFileParser:
+    parser = RobotFileParser()
+    parser.parse(["User-agent: *", "Disallow: /"])
+    return parser
 
 
-def fetch_bytes(url: str, timeout: float = DEFAULT_TIMEOUT) -> bytes:
-    """url の本文をバイト列で返す(画像取得用)。4xx/5xx は HTTPError を送出する。"""
-    response = _session.get(url, timeout=timeout)
-    response.raise_for_status()
-    return response.content
+def _allow_all() -> RobotFileParser:
+    parser = RobotFileParser()
+    parser.parse([])
+    return parser
 
 
-def is_allowed_by_robots(url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
-    """robots.txt で url の取得が許可されているか。robots.txt を取得できない場合は許可とみなす。"""
+def _fetch_robots(origin: str) -> tuple[RobotFileParser, float]:
+    """origin の robots.txt を取得して解釈する。(パーサー, 保持する秒数) を返す。"""
+    robots_url = f"{origin}/robots.txt"
+    try:
+        response = _get(robots_url)
+        try:
+            status = response.status_code
+            if status >= 500:
+                logger.warning("robots.txt がサーバーエラー(HTTP %s)のため、全体を拒否として扱う: %s", status, origin)
+                return _disallow_all(), _ROBOTS_FAILURE_TTL_SEC
+            if status >= 400:
+                logger.debug("robots.txt なし(HTTP %s)のため、全体を許可として扱う: %s", status, origin)
+                return _allow_all(), _ROBOTS_TTL_SEC
+            body = _read_body(response, _ROBOTS_MAX_BYTES, truncate=True)
+        finally:
+            response.close()
+    except requests.RequestException as exc:
+        logger.warning("robots.txt を取得できないため、全体を拒否として扱う: %s (%s)", origin, type(exc).__name__)
+        return _disallow_all(), _ROBOTS_FAILURE_TTL_SEC
+
+    parser = RobotFileParser()
+    parser.parse(body.decode("utf-8", errors="replace").splitlines())
+    logger.debug("robots.txt を取得した: %s (%d バイト)", origin, len(body))
+    return parser, _ROBOTS_TTL_SEC
+
+
+def _robots_for(url: str) -> RobotFileParser:
     parts = urlparse(url)
     origin = f"{parts.scheme}://{parts.netloc}"
-
+    now = time.monotonic()
     with _robots_lock:
-        parser = _robots_cache.get(origin)
+        entry = _robots_cache.get(origin)
+        if entry is not None and now < entry.expires_at:
+            return entry.parser
 
-    if parser is None:
-        parser = RobotFileParser()
-        try:
-            response = _session.get(f"{origin}/robots.txt", timeout=timeout)
-            if response.status_code == 200:
-                parser.parse(response.text.splitlines())
-            else:
-                parser.parse([])  # ルール無し = すべて許可
-        except requests.RequestException:
-            parser.parse([])
-        with _robots_lock:
-            _robots_cache[origin] = parser
+    parser, ttl = _fetch_robots(origin)
+    with _robots_lock:
+        if len(_robots_cache) >= _ROBOTS_MAX_ENTRIES:
+            _robots_cache.pop(next(iter(_robots_cache)))  # 最も古く登録されたものを捨てる
+        _robots_cache[origin] = _RobotsEntry(parser, time.monotonic() + ttl)
+    return parser
 
-    return parser.can_fetch(USER_AGENT, url)
+
+def is_allowed_by_robots(url: str) -> bool:
+    """robots.txt で url の取得が許可されているか。取得できない場合の扱いは RFC 9309 に従う。"""
+    allowed = _robots_for(url).can_fetch(PRODUCT_TOKEN, url)
+    if not allowed:
+        logger.info("robots.txt により許可されていない: %s", safe_url(url))
+    return allowed
+
+
+def crawl_delay_for(url: str) -> float | None:
+    """robots.txt の Crawl-delay(秒)。指定がなければ None。"""
+    delay = _robots_for(url).crawl_delay(PRODUCT_TOKEN)
+    if delay is None:
+        return None
+    try:
+        return float(delay)
+    except (TypeError, ValueError):
+        return None

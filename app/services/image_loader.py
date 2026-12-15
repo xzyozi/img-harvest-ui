@@ -7,9 +7,12 @@ from PIL import Image
 from scraper.http_client import fetch_bytes
 
 
-def load_image(url: str) -> Image.Image:
-    """url の画像を取得してデコードする。通信エラーとデコード失敗は例外で返す。"""
-    image = Image.open(io.BytesIO(fetch_bytes(url)))
+def load_image(url: str, referer: str | None = None) -> Image.Image:
+    """url の画像を取得してデコードする。通信エラーとデコード失敗は例外で返す。
+
+    referer は、収集元のページ URL。ホットリンク対策のサイトで、画像を取得できるようにするために付ける。
+    """
+    image = Image.open(io.BytesIO(fetch_bytes(url, referer)))
     image.load()  # 遅延デコードをワーカースレッドで済ませる
     return image
 
