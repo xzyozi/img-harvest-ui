@@ -3,15 +3,26 @@
 import logging
 import tkinter as tk
 
-from app.storage.settings import load_settings
+from app.logging_setup import configure_logging
+from app.storage.settings import DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, load_settings
 from app.ui.main_window import MainWindow
+from scraper.http_client import configure as configure_http
+
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = load_settings()
+    log_path = configure_logging(settings.log_level, DEFAULT_LOG_DIR if settings.log_to_file else None)
+    configure_http(settings.http_config())
+    logger.info(
+        "started. config=%s log=%s level=%s", DEFAULT_CONFIG_PATH.name, log_path and log_path.name, settings.log_level
+    )
+
     root = tk.Tk()
-    MainWindow(root, load_settings())
+    MainWindow(root, settings)
     root.mainloop()
+    logger.info("stopped")
 
 
 if __name__ == "__main__":

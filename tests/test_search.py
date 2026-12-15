@@ -1,7 +1,14 @@
+from PIL import Image, UnidentifiedImageError
 import pytest
 import requests
 
 from app.services.search import describe_error, validate_search_url
+from scraper.http_client import (
+    DisallowedByRobotsError,
+    EmptyResponseError,
+    ResponseTooLargeError,
+    UnexpectedContentTypeError,
+)
 
 
 @pytest.mark.parametrize(
@@ -53,3 +60,27 @@ def test_describe_error_connection() -> None:
 
 def test_describe_error_other_includes_type_and_message() -> None:
     assert describe_error(ValueError("bad")) == "ValueError: bad"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ResponseTooLargeError("応答が大きすぎます"), "応答が大きすぎます。"),
+        (UnexpectedContentTypeError("HTMLではない応答です(Content-Type: image/png)"), "image/png"),
+        (EmptyResponseError("応答の本文が空です"), "応答の本文が空です。"),
+        (DisallowedByRobotsError("robots.txt により取得が許可されていません"), "robots.txt"),
+    ],
+)
+def test_describe_error_fetch_errors_show_their_message(error: Exception, expected: str) -> None:
+    assert expected in describe_error(error)
+    assert "FetchError" not in describe_error(error)  # 型名ではなく、利用者向けのメッセージを出す
+
+
+def test_describe_error_undecodable_image() -> None:
+    message = describe_error(UnidentifiedImageError("cannot identify image file"))
+    assert "画像として読み込めません" in message
+    assert "cannot identify" not in message
+
+
+def test_describe_error_decompression_bomb() -> None:
+    assert "大きすぎる" in describe_error(Image.DecompressionBombError("too many pixels"))

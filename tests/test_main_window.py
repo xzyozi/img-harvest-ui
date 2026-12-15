@@ -87,11 +87,28 @@ def _wait_until(window: MainWindow, condition: Callable[[], bool], timeout: floa
 def _window_with(make_window: WindowFactory, urls: list[str]) -> tuple[MainWindow, list[str]]:
     loaded: list[str] = []
 
-    def fake_load(url: str) -> Image.Image:
+    def fake_load(url: str, referer: str | None) -> Image.Image:
         loaded.append(url)
         return Image.new("RGB", (40, 30), "blue")
 
     return make_window(collect=lambda url: urls, image_loader=fake_load), loaded
+
+
+def test_image_is_loaded_with_the_searched_page_as_referer(make_window: WindowFactory) -> None:
+    referers: list[str | None] = []
+
+    def fake_load(url: str, referer: str | None) -> Image.Image:
+        referers.append(referer)
+        return Image.new("RGB", (40, 30), "blue")
+
+    window = make_window(collect=lambda url: URLS, image_loader=fake_load)
+    window.url_var.set("  https://example.com/gallery/  ")
+    window.on_search()
+    _wait_until(window, lambda: len(referers) == 1)
+    window.on_next()
+    _wait_until(window, lambda: len(referers) == 2)
+
+    assert referers == ["https://example.com/gallery/", "https://example.com/gallery/"]  # 前後の空白は除かれる
 
 
 def test_search_collects_urls_and_shows_first_image(make_window: WindowFactory) -> None:
@@ -168,7 +185,7 @@ def test_stale_search_result_is_ignored(make_window: WindowFactory) -> None:
 
 
 def test_image_error_shows_status_and_keeps_navigation(make_window: WindowFactory) -> None:
-    def failing_loader(url: str) -> Image.Image:
+    def failing_loader(url: str, referer: str | None) -> Image.Image:
         raise OSError("decode failed")
 
     window = make_window(collect=lambda url: URLS, image_loader=failing_loader)

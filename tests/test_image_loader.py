@@ -38,19 +38,31 @@ def _png_bytes(size: tuple[int, int]) -> bytes:
 
 
 def test_load_image_decodes_fetched_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    requested: list[str] = []
+    requested: list[tuple[str, str | None]] = []
 
-    def fake_fetch(url: str) -> bytes:
-        requested.append(url)
+    def fake_fetch(url: str, referer: str | None = None) -> bytes:
+        requested.append((url, referer))
         return _png_bytes((30, 20))
 
     monkeypatch.setattr(image_loader, "fetch_bytes", fake_fetch)
     image = load_image("https://example.com/a.png")
     assert image.size == (30, 20)
-    assert requested == ["https://example.com/a.png"]
+    assert requested == [("https://example.com/a.png", None)]
+
+
+def test_load_image_passes_referer_to_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    requested: list[tuple[str, str | None]] = []
+
+    def fake_fetch(url: str, referer: str | None = None) -> bytes:
+        requested.append((url, referer))
+        return _png_bytes((10, 10))
+
+    monkeypatch.setattr(image_loader, "fetch_bytes", fake_fetch)
+    load_image("https://cdn.example.net/a.png", "https://example.com/gallery/")
+    assert requested == [("https://cdn.example.net/a.png", "https://example.com/gallery/")]
 
 
 def test_load_image_raises_on_undecodable_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(image_loader, "fetch_bytes", lambda url: b"<html>not an image</html>")
+    monkeypatch.setattr(image_loader, "fetch_bytes", lambda url, referer=None: b"<html>not an image</html>")
     with pytest.raises(UnidentifiedImageError):
         load_image("https://example.com/a.png")

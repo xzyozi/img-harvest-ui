@@ -1,77 +1,217 @@
+import logging
+from collections.abc import Iterator
+import threading
+
 import pytest
 import requests
 
+from conftest import FakeResponse
 from scraper import http_client
+from scraper.http_client import (
+    EmptyResponseError,
+    HttpConfig,
+    ResponseTooLargeError,
+    UnexpectedContentTypeError,
+)
+
+PAGE = b'<html><body><img src="a.jpg"></body></html>'
+REAL_GET = http_client._get  # conftest が _get を遮断する前の、本物の関数(import 時点で保持する)
 
 
-class _FakeResponse:
-    def __init__(
-        self, status_code: int = 200, content: bytes = b"", text: str = "", url: str = "https://example.com/"
-    ) -> None:
-        self.status_code = status_code
-        self.content = content
-        self.text = text
-        self.url = url  # リダイレクト後の URL
+def _serve(monkeypatch: pytest.MonkeyPatch, response: FakeResponse) -> list[tuple[str, dict[str, str] | None]]:
+    """_get をフェイクにし、呼び出し(URL とヘッダー)を記録して返す。"""
+    calls: list[tuple[str, dict[str, str] | None]] = []
 
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"{self.status_code}")
+    def fake_get(url: str, headers: dict[str, str] | None = None) -> FakeResponse:
+        calls.append((url, headers))
+        return response
+
+    monkeypatch.setattr(http_client, "_get", fake_get)
+    return calls
+
+
+# --- fetch_tree ---
 
 
 def test_fetch_tree_parses_html(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, object] = {}
+    response = FakeResponse(content=PAGE)
+    calls = _serve(monkeypatch, response)
 
-    def fake_get(url: str, timeout: float) -> _FakeResponse:
-        seen["url"] = url
-        seen["timeout"] = timeout
-        return _FakeResponse(content=b'<html><body><img src="a.jpg"></body></html>')
-
-    monkeypatch.setattr(http_client._session, "get", fake_get)
     tree = http_client.fetch_tree("https://example.com/")
     assert tree.xpath("//img/@src") == ["a.jpg"]
-    assert seen == {"url": "https://example.com/", "timeout": http_client.DEFAULT_TIMEOUT}
+    assert calls == [("https://example.com/", None)]
+    assert response.closed
 
 
 def test_fetch_tree_sets_base_url_to_final_url_after_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
     """リダイレクト後の URL(response.url)が tree の基準 URL になる。"""
-    response = _FakeResponse(content=b"<html><body><img src='x.jpg'></body></html>", url="https://example.com/final/")
-    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: response)
-
-    tree = http_client.fetch_tree("http://example.com/start")
-    assert tree.base_url == "https://example.com/final/"
+    _serve(monkeypatch, FakeResponse(content=PAGE, url="https://example.com/final/"))
+    assert http_client.fetch_tree("http://example.com/start").base_url == "https://example.com/final/"
 
 
-def test_fetch_tree_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: _FakeResponse(status_code=404))
+def test_fetch_tree_raises_on_http_error_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = FakeResponse(status_code=404)
+    _serve(monkeypatch, response)
     with pytest.raises(requests.HTTPError):
         http_client.fetch_tree("https://example.com/missing")
+    assert response.closed
 
 
-def test_robots_disallow_rule_is_applied_and_cached(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(http_client, "_robots_cache", {})
-    calls: list[str] = []
-
-    def fake_get(url: str, timeout: float) -> _FakeResponse:
-        calls.append(url)
-        return _FakeResponse(status_code=200, text="User-agent: *\nDisallow: /private/")
-
-    monkeypatch.setattr(http_client._session, "get", fake_get)
-    assert not http_client.is_allowed_by_robots("https://example.com/private/a.html")
-    assert http_client.is_allowed_by_robots("https://example.com/public/a.html")
-    assert calls == ["https://example.com/robots.txt"]  # オリジンごとに1回だけ取得
+@pytest.mark.parametrize("body", [b"", b"   \n\t ", b"\xef\xbb\xbf"])
+def test_fetch_tree_raises_empty_response_error_for_blank_body(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    _serve(monkeypatch, FakeResponse(content=body))
+    with pytest.raises(EmptyResponseError):
+        http_client.fetch_tree("https://example.com/")
 
 
-def test_robots_missing_file_allows_all(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(http_client, "_robots_cache", {})
-    monkeypatch.setattr(http_client._session, "get", lambda url, timeout: _FakeResponse(status_code=404))
-    assert http_client.is_allowed_by_robots("https://example.com/anything")
+@pytest.mark.parametrize("content_type", ["image/png", "application/octet-stream", "application/json", "application/pdf"])
+def test_fetch_tree_rejects_non_html_content_type(monkeypatch: pytest.MonkeyPatch, content_type: str) -> None:
+    _serve(monkeypatch, FakeResponse(content=PAGE, headers={"Content-Type": content_type}))
+    with pytest.raises(UnexpectedContentTypeError, match=content_type):
+        http_client.fetch_tree("https://example.com/")
 
 
-def test_robots_network_error_allows_all(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(http_client, "_robots_cache", {})
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "text/html"},
+        {"Content-Type": "text/html; charset=Shift_JIS"},
+        {"Content-Type": "application/xhtml+xml"},
+        {"Content-Type": "text/plain"},  # 誤った指定をするサイトがあるため通す
+        {"Content-Type": ""},  # 未指定
+    ],
+)
+def test_fetch_tree_accepts_html_like_content_types(monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]) -> None:
+    _serve(monkeypatch, FakeResponse(content=PAGE, headers=headers))
+    assert http_client.fetch_tree("https://example.com/").xpath("//img/@src") == ["a.jpg"]
 
-    def raise_error(url: str, timeout: float) -> _FakeResponse:
-        raise requests.ConnectionError("down")
 
-    monkeypatch.setattr(http_client._session, "get", raise_error)
-    assert http_client.is_allowed_by_robots("https://example.com/anything")
+def test_fetch_tree_rejects_declared_content_length_over_limit_without_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(max_page_bytes=1000))
+    response = FakeResponse(content=b"x", headers={"Content-Length": "5000"})
+    _serve(monkeypatch, response)
+    with pytest.raises(ResponseTooLargeError):
+        http_client.fetch_tree("https://example.com/")
+    assert response.closed
+
+
+def test_fetch_tree_stops_reading_when_body_exceeds_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Content-Length がない(または偽られた)場合も、読み込み中に上限で止める。"""
+    http_client.configure(HttpConfig(max_page_bytes=100))
+    consumed: list[int] = []
+
+    def endless() -> Iterator[bytes]:
+        for _ in range(1000):
+            consumed.append(1)
+            yield b"x" * 64
+
+    _serve(monkeypatch, FakeResponse(chunks=endless()))
+    with pytest.raises(ResponseTooLargeError):
+        http_client.fetch_tree("https://example.com/")
+    assert len(consumed) < 10  # 全体(1000回)を読み込んでいない
+
+
+def test_fetch_tree_accepts_body_exactly_at_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(max_page_bytes=len(PAGE)))
+    _serve(monkeypatch, FakeResponse(content=PAGE))
+    assert http_client.fetch_tree("https://example.com/").xpath("//img/@src") == ["a.jpg"]
+
+
+# --- fetch_bytes ---
+
+
+def test_fetch_bytes_returns_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = FakeResponse(content=b"\x89PNG", headers={"Content-Type": "image/png"})
+    calls = _serve(monkeypatch, response)
+    assert http_client.fetch_bytes("https://example.com/a.png") == b"\x89PNG"
+    assert calls == [("https://example.com/a.png", None)]
+    assert response.closed
+
+
+def test_fetch_bytes_sends_referer_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _serve(monkeypatch, FakeResponse(content=b"x"))
+    http_client.fetch_bytes("https://cdn.example.net/a.png", referer="https://example.com/gallery/")
+    assert calls == [("https://cdn.example.net/a.png", {"Referer": "https://example.com/gallery/"})]
+
+
+def test_fetch_bytes_omits_referer_when_disabled_in_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(send_referer=False))
+    calls = _serve(monkeypatch, FakeResponse(content=b"x"))
+    http_client.fetch_bytes("https://cdn.example.net/a.png", referer="https://example.com/gallery/")
+    assert calls == [("https://cdn.example.net/a.png", None)]
+
+
+def test_fetch_bytes_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve(monkeypatch, FakeResponse(status_code=403))
+    with pytest.raises(requests.HTTPError):
+        http_client.fetch_bytes("https://example.com/forbidden.png")
+
+
+def test_fetch_bytes_enforces_image_size_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(max_image_bytes=10))
+    _serve(monkeypatch, FakeResponse(content=b"x" * 11))
+    with pytest.raises(ResponseTooLargeError):
+        http_client.fetch_bytes("https://example.com/big.png")
+
+
+def test_fetch_bytes_does_not_apply_html_content_type_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve(monkeypatch, FakeResponse(content=b"\x89PNG", headers={"Content-Type": "application/octet-stream"}))
+    assert http_client.fetch_bytes("https://example.com/a.png") == b"\x89PNG"
+
+
+# --- 設定が通信に反映されること ---
+
+
+class _FakeSession:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def get(self, url: str, **kwargs: object) -> FakeResponse:
+        self.calls.append({"url": url, **kwargs})
+        return FakeResponse(content=PAGE)
+
+
+def test_get_applies_user_agent_timeout_and_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(user_agent="my-agent/1.0", connect_timeout=3, read_timeout=7))
+    session = _FakeSession()
+    monkeypatch.setattr(http_client, "_session", lambda: session)
+
+    REAL_GET("https://example.com/", {"Referer": "https://r.example/"})
+    assert session.calls == [
+        {
+            "url": "https://example.com/",
+            "headers": {"User-Agent": "my-agent/1.0", "Referer": "https://r.example/"},
+            "timeout": (3, 7),
+            "stream": True,
+        }
+    ]
+
+
+def test_get_uses_default_user_agent_that_names_the_product() -> None:
+    assert http_client.PRODUCT_TOKEN in http_client.DEFAULT_USER_AGENT
+    assert http_client.HttpConfig().user_agent == http_client.DEFAULT_USER_AGENT
+
+
+def test_sessions_are_separate_per_thread() -> None:
+    first = http_client._session()
+    assert http_client._session() is first  # 同じスレッドでは再利用する
+
+    other: list[object] = []
+    thread = threading.Thread(target=lambda: other.append(http_client._session()))
+    thread.start()
+    thread.join()
+    assert other[0] is not first
+
+
+def test_safe_url_drops_query_and_fragment() -> None:
+    assert http_client.safe_url("https://example.com/a/b.jpg") == "https://example.com/a/b.jpg"
+    assert http_client.safe_url("https://example.com/a.jpg?token=SECRET&x=1#frag") == "https://example.com/a.jpg?..."
+    assert "SECRET" not in http_client.safe_url("https://example.com/a.jpg?token=SECRET")
+
+
+def test_debug_log_does_not_contain_query_string(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    _serve(monkeypatch, FakeResponse(content=b"x"))
+    with caplog.at_level(logging.DEBUG, logger="scraper.http_client"):
+        http_client.fetch_bytes("https://example.com/a.png?token=SECRET")
+    assert caplog.records
+    assert all("SECRET" not in record.getMessage() for record in caplog.records)

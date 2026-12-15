@@ -1,9 +1,11 @@
+import logging
 from pathlib import Path
 
 import pytest
 
 from app.storage import settings as settings_module
 from app.storage.settings import Settings, load_settings
+from scraper.http_client import HttpConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,6 +86,104 @@ def test_percent_sign_is_not_interpolated(tmp_path: Path) -> None:
 
 def test_default_path_is_data_config_ini() -> None:
     assert settings_module.DEFAULT_CONFIG_PATH == PROJECT_ROOT / "data" / "config.ini"
+
+
+# --- [http] / [logging] ---
+
+
+def test_http_and_logging_values_are_read(tmp_path: Path) -> None:
+    text = (
+        "[http]\n"
+        "user_agent = my-agent/2.0 (+https://example.com)\n"
+        "connect_timeout = 3.5\nread_timeout = 12\n"
+        "max_page_mb = 5\nmax_image_mb = 50\n"
+        "page_interval = 0\nsend_referer = no\n"
+        "[logging]\nlevel = debug\nto_file = false\n"
+    )
+    loaded = load_settings(_write(tmp_path / "c.ini", text))
+    assert loaded == Settings(
+        user_agent="my-agent/2.0 (+https://example.com)",
+        connect_timeout=3.5,
+        read_timeout=12.0,
+        max_page_mb=5,
+        max_image_mb=50,
+        page_interval_sec=0.0,
+        send_referer=False,
+        log_level="DEBUG",  # 大文字に正規化される
+        log_to_file=False,
+    )
+
+
+def test_http_config_is_built_from_settings() -> None:
+    config = Settings(max_page_mb=2, max_image_mb=3, page_interval_sec=2.5, send_referer=False).http_config()
+    assert config.max_page_bytes == 2 * 1024 * 1024
+    assert config.max_image_bytes == 3 * 1024 * 1024
+    assert config.page_interval_sec == 2.5
+    assert config.send_referer is False
+    assert config.user_agent == Settings().user_agent
+
+
+def test_settings_defaults_match_http_config_defaults() -> None:
+    """INI の既定値(Settings)と、通信の既定値(HttpConfig)が食い違わないこと。"""
+    assert Settings().http_config() == HttpConfig()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("connect_timeout", "0"),
+        ("connect_timeout", "-1"),
+        ("connect_timeout", "abc"),
+        ("connect_timeout", "nan"),
+        ("read_timeout", "inf"),
+        ("max_page_mb", "0"),
+        ("max_page_mb", "1.5"),
+        ("max_image_mb", "-3"),
+        ("page_interval", "-0.5"),
+        ("page_interval", "soon"),
+        ("send_referer", "maybe"),
+    ],
+)
+def test_invalid_http_values_fall_back_to_defaults(tmp_path: Path, key: str, value: str) -> None:
+    assert load_settings(_write(tmp_path / "c.ini", f"[http]\n{key} = {value}\n")) == Settings()
+
+
+@pytest.mark.parametrize(
+    "user_agent",
+    ["", "   ", "日本語のエージェント", "agent\x7f", "agent/1.0 \u00e9"],
+    ids=["empty", "blank", "japanese", "control-char", "latin1"],
+)
+def test_invalid_user_agent_falls_back_to_default(tmp_path: Path, user_agent: str) -> None:
+    loaded = load_settings(_write(tmp_path / "c.ini", f"[http]\nuser_agent = {user_agent}\n"))
+    assert loaded.user_agent == Settings().user_agent
+
+
+def test_invalid_log_level_falls_back_to_default(tmp_path: Path) -> None:
+    assert load_settings(_write(tmp_path / "c.ini", "[logging]\nlevel = verbose\n")).log_level == "INFO"
+
+
+def test_one_invalid_value_does_not_discard_the_others(tmp_path: Path) -> None:
+    text = "[http]\nconnect_timeout = abc\nmax_page_mb = 7\n[window]\nwidth = 1500\n"
+    assert load_settings(_write(tmp_path / "c.ini", text)) == Settings(max_page_mb=7, window_width=1500)
+
+
+def test_invalid_value_is_logged_as_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.storage.settings"):
+        load_settings(_write(tmp_path / "c.ini", "[http]\nconnect_timeout = abc\n"))
+    assert any("connect_timeout" in record.getMessage() for record in caplog.records)
+
+
+def test_missing_keys_are_not_logged_as_warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.storage.settings"):
+        load_settings(_write(tmp_path / "c.ini", "[window]\nwidth = 1200\n"))
+        load_settings(tmp_path / "none.ini")
+    assert not caplog.records
+
+
+def test_syntax_error_is_logged_as_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="app.storage.settings"):
+        load_settings(_write(tmp_path / "c.ini", "width = 1\n"))
+    assert any("読めない" in record.getMessage() for record in caplog.records)
 
 
 def test_example_file_matches_defaults(tmp_path: Path) -> None:

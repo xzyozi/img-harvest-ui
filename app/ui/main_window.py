@@ -6,6 +6,7 @@
 
 from collections.abc import Callable
 from functools import partial
+import logging
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -17,6 +18,9 @@ from app.services.search import describe_error, validate_search_url
 from app.services.viewer_state import ViewerState
 from app.storage.settings import Settings
 from scraper import SurDeep_imgthread
+from scraper.http_client import safe_url
+
+logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_MS = 50
 RESIZE_DEBOUNCE_MS = 50
@@ -31,13 +35,14 @@ class MainWindow:
         settings: Settings,
         runner: BackgroundRunner | None = None,
         collect: Callable[[str], list[str]] = SurDeep_imgthread,
-        image_loader: Callable[[str], Image.Image] = load_image,
+        image_loader: Callable[[str, str | None], Image.Image] = load_image,
     ) -> None:
         self.root = root
         self.runner = runner or BackgroundRunner()
         self.state = ViewerState()
         self._collect = collect
         self._image_loader = image_loader
+        self._source_url: str | None = None  # 収集元のページ URL。画像取得の Referer に使う
 
         self._search_token = 0
         self._image_token = 0
@@ -123,8 +128,10 @@ class MainWindow:
             return
         self._search_token += 1
         token = self._search_token
+        self._source_url = url
         self.search_button.state(["disabled"])
         self.status_var.set("画像URLを収集中...")
+        logger.info("search started: %s", safe_url(url))
         self.runner.submit(
             partial(self._collect, url),
             partial(self._on_collected, token),
@@ -133,9 +140,11 @@ class MainWindow:
 
     def _on_collected(self, token: int, urls: list[str]) -> None:
         if token != self._search_token:
+            logger.debug("stale search result ignored (token=%d, current=%d)", token, self._search_token)
             return
         self.search_button.state(["!disabled"])
         self.state.load(urls)
+        logger.info("search finished: %d image URLs", len(urls))
         if not urls:
             self._clear_image("画像が見つかりませんでした(0件)")
             self.status_var.set("画像が見つかりませんでした(0件)")
@@ -149,6 +158,7 @@ class MainWindow:
             return
         self.search_button.state(["!disabled"])
         self.status_var.set("画像URLの収集に失敗しました")
+        logger.warning("search failed: %s: %s", type(exc).__name__, exc, exc_info=exc)
         messagebox.showerror("収集エラー", describe_error(exc))
 
     # --- 表示 ---
@@ -170,7 +180,7 @@ class MainWindow:
         token = self._image_token
         self.status_var.set(f"読み込み中: {url}")
         self.runner.submit(
-            partial(self._image_loader, url),
+            partial(self._image_loader, url, self._source_url),
             partial(self._on_image_loaded, token, url),
             partial(self._on_image_error, token, url),
         )
@@ -180,6 +190,7 @@ class MainWindow:
             return
         self._image = image
         self.status_var.set(url)
+        logger.debug("image loaded: %s %dx%d", safe_url(url), image.width, image.height)
         self._render()
 
     def _on_image_error(self, token: int, url: str, exc: Exception) -> None:
@@ -187,6 +198,7 @@ class MainWindow:
             return
         self._clear_image("画像を読み込めませんでした")
         self.status_var.set(f"読み込み失敗: {url} ({describe_error(exc)})")
+        logger.warning("image load failed: %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
 
     def _update_position(self) -> None:
         number = self.state.index + 1 if self.state.count else 0
