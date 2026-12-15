@@ -28,13 +28,18 @@ def _dedupe(items: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+def _resolve_all(base_url: str, srcs: list[str]) -> list[str]:
+    """各 src を絶対URLにする。空の src など、解決できないものは除く。"""
+    resolved = (resolve_img_url(base_url, src) for src in srcs)
+    return [item for item in resolved if item is not None]
+
+
 def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     """`//img/@src` を絶対URLで返す。"""
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for src in tree.xpath("//img/@src"):
-            img_tags.append(resolve_img_url(url, src))
+        img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
     except Exception:
         logger.warning("img_web_surfaceList failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -46,13 +51,11 @@ def img_webS_srcList(urls: list[str]) -> list[str]:
     for url in urls:
         tree = fetch_tree(url)
         try:
-            for src in tree.xpath("//img/@src"):
-                img_tags.append(resolve_img_url(url, src))
+            img_tags.extend(_resolve_all(url, tree.xpath("//img/@src")))
         except Exception:
             logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
         try:
-            for src in tree.xpath("a/img/@src"):
-                img_tags.append(resolve_img_url(url, src))
+            img_tags.extend(_resolve_all(url, tree.xpath("a/img/@src")))
         except Exception:
             logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
 
@@ -72,12 +75,11 @@ def deepHTML_img(url: str) -> list[str]:
         for href in tree.xpath("//a/@href"):
             # 連続取得: robots.txt を確認し、リンク先ごとに待機する
             link = resolve_img_url(url, href)
-            if not is_allowed_by_robots(link):
+            if link is None or not is_allowed_by_robots(link):
                 continue
             time.sleep(PAGE_INTERVAL_SEC)
             tree_link = fetch_tree(link)
-            for src in tree_link.xpath("/img/@src"):
-                img_tags.append(resolve_img_url(url, src))
+            img_tags.extend(_resolve_all(url, tree_link.xpath("/img/@src")))
     except Exception:
         logger.warning("deepHTML_img failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -89,8 +91,7 @@ def img_web_AHREFsrc(url: str, tree: html.HtmlElement | None = None) -> list[str
     a_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for href in tree.xpath("//a/@href"):
-            a_tags.append(resolve_img_url(url, href))
+        a_tags.extend(_resolve_all(url, tree.xpath("//a/@href")))
     except Exception:
         logger.warning("img_web_AHREFsrc failed: %s", url, exc_info=True)
 
@@ -106,8 +107,7 @@ def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for src in tree.xpath("//p/img/@src"):
-            img_tags.append(resolve_img_url(url, src))
+        img_tags.extend(_resolve_all(url, tree.xpath("//p/img/@src")))
     except Exception:
         logger.warning("web_P_imgsrc failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -122,7 +122,8 @@ def detaSlider(url: str, tree: html.HtmlElement | None = None) -> list[str]:
     tree = _tree_of(url, tree)
     try:
         for src in tree.xpath("//img/@data-src"):
-            img_tags.append(src)
+            if src.strip():  # 空の data-src は除く(値そのものは変えない)
+                img_tags.append(src)
     except Exception:
         logger.warning("detaSlider failed: %s", url, exc_info=True)
     return _dedupe(img_tags)
@@ -133,8 +134,7 @@ def img_web_Aimgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]
     img_tags: list[str] = []
     tree = _tree_of(url, tree)
     try:
-        for src in tree.xpath("//a/img/@src"):
-            img_tags.append(resolve_img_url(url, src))
+        img_tags.extend(_resolve_all(url, tree.xpath("//a/img/@src")))
     except Exception:
         logger.warning("img_web_Aimgsrc failed: %s", url, exc_info=True)
     return _dedupe(img_tags)

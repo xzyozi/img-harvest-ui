@@ -125,3 +125,72 @@ def test_img_webs_srclist_merges_pages_and_waits_between_pages(monkeypatch: pyte
         "https://b.example.com/3.jpg",
     ]
     assert sleeps == [image_scraper.PAGE_INTERVAL_SEC] * 2
+
+
+# --- 空の src / href(#14) ---
+
+BLANK_SRC_HTML = """
+<html><body>
+  <img src="">
+  <img src="   ">
+  <img src="#">
+  <img src="ok.jpg">
+  <img data-src="">
+  <img data-src="  ">
+  <img data-src="/lazy/ok.webp">
+  <p><img src=""><img src="in_p.png"></p>
+  <a href=""><img src=""></a>
+  <a href="#top">top</a>
+  <a href="/full/ok.jpg">full</a>
+</body></html>
+"""
+
+PAGE_URLS = {PAGE_URL, "https://example.com/dir/page.html#top"}
+
+
+@pytest.fixture
+def blank_tree() -> html.HtmlElement:
+    return html.fromstring(BLANK_SRC_HTML)
+
+
+@pytest.mark.parametrize(
+    ("func", "expected"),
+    [
+        (image_scraper.img_web_surfaceList, ["https://example.com/dir/ok.jpg", "https://example.com/dir/in_p.png"]),
+        (image_scraper.img_web_AHREFsrc, ["https://example.com/full/ok.jpg"]),
+        (image_scraper.img_web_Aimgsrc, []),
+        (image_scraper.web_P_imgsrc, ["https://example.com/dir/in_p.png"]),
+        (image_scraper.detaSlider, ["/lazy/ok.webp"]),
+    ],
+)
+def test_extractors_skip_blank_src_and_never_return_the_page_itself(
+    blank_tree: html.HtmlElement,
+    func: Callable[[str, html.HtmlElement | None], list[str]],
+    expected: list[str],
+) -> None:
+    result = func(PAGE_URL, blank_tree)
+    assert result == expected
+    assert not PAGE_URLS & set(result)
+
+
+def test_sur_deep_imgthread_skips_blank_src(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(BLANK_SRC_HTML))
+    result = image_scraper.SurDeep_imgthread(PAGE_URL)
+
+    assert not PAGE_URLS & set(result)
+    assert "" not in result
+    assert result == [
+        "https://example.com/dir/ok.jpg",
+        "https://example.com/dir/in_p.png",
+        "https://example.com/full/ok.jpg",
+        "/lazy/ok.webp",
+    ]
+
+
+def test_img_webs_srclist_skips_blank_src(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(BLANK_SRC_HTML))
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    result = image_scraper.img_webS_srcList([PAGE_URL])
+    assert not PAGE_URLS & set(result)
+    assert result == ["https://example.com/dir/ok.jpg", "https://example.com/dir/in_p.png"]
