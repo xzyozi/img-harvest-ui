@@ -1,0 +1,168 @@
+"""画像URLの抽出関数群。GUI に依存しない。
+
+XPath の '//' は全階層を対象にするため、1回の評価で足りる。
+1ページの取得とパースは SurDeep_imgthread が1回だけ行い、各関数へ共有する。
+"""
+
+import logging
+import threading
+import time
+
+from lxml import html
+
+from scraper.http_client import fetch_tree, is_allowed_by_robots
+from scraper.url_resolve import is_image_url, resolve_img_url
+
+logger = logging.getLogger(__name__)
+
+PAGE_INTERVAL_SEC = 1  # 複数ページの連続取得時の待機秒数
+
+
+def _tree_of(url: str, tree: html.HtmlElement | None = None) -> html.HtmlElement:
+    """tree が渡されていればそれを使い、無ければ取得する。(1ページの重複取得を避けるため)"""
+    return tree if tree is not None else fetch_tree(url)
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    """出現順を保ったまま重複を除く。"""
+    return list(dict.fromkeys(items))
+
+
+def img_web_surfaceList(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`//img/@src` を絶対URLで返す。"""
+    img_tags: list[str] = []
+    tree = _tree_of(url, tree)
+    try:
+        for src in tree.xpath("//img/@src"):
+            img_tags.append(resolve_img_url(url, src))
+    except Exception:
+        logger.warning("img_web_surfaceList failed: %s", url, exc_info=True)
+    return _dedupe(img_tags)
+
+
+def img_webS_srcList(urls: list[str]) -> list[str]:
+    """複数URLに対する `//img/@src` と `a/img/@src` を統合して返す。ページ間は待機する。"""
+    img_tags: list[str] = []
+    for url in urls:
+        tree = fetch_tree(url)
+        try:
+            for src in tree.xpath("//img/@src"):
+                img_tags.append(resolve_img_url(url, src))
+        except Exception:
+            logger.warning("img_webS_srcList (//img/@src) failed: %s", url, exc_info=True)
+        try:
+            for src in tree.xpath("a/img/@src"):
+                img_tags.append(resolve_img_url(url, src))
+        except Exception:
+            logger.warning("img_webS_srcList (a/img/@src) failed: %s", url, exc_info=True)
+
+        time.sleep(PAGE_INTERVAL_SEC)  # ページ間の待機(複数ページの連続取得用)
+
+    return _dedupe(img_tags)
+
+
+def deepHTML_img(url: str) -> list[str]:
+    """リンク先ページを取得して画像を探す。現在は未使用。
+
+    既知の制限: XPath `/img/@src` は html ルート直下の img だけを指すため、通常は何も取得できない。
+    """
+    img_tags: list[str] = []
+    tree = fetch_tree(url)
+    try:
+        for href in tree.xpath("//a/@href"):
+            # 連続取得: robots.txt を確認し、リンク先ごとに待機する
+            link = resolve_img_url(url, href)
+            if not is_allowed_by_robots(link):
+                continue
+            time.sleep(PAGE_INTERVAL_SEC)
+            tree_link = fetch_tree(link)
+            for src in tree_link.xpath("/img/@src"):
+                img_tags.append(resolve_img_url(url, src))
+    except Exception:
+        logger.warning("deepHTML_img failed: %s", url, exc_info=True)
+    return _dedupe(img_tags)
+
+
+def img_web_AHREFsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`//a/@href` のうち、画像拡張子のものを絶対URLで返す。"""
+    img_tags: list[str] = []
+    a_tags: list[str] = []
+    tree = _tree_of(url, tree)
+    try:
+        for href in tree.xpath("//a/@href"):
+            a_tags.append(resolve_img_url(url, href))
+    except Exception:
+        logger.warning("img_web_AHREFsrc failed: %s", url, exc_info=True)
+
+    for href in a_tags:
+        # クエリ付き(a.jpg?w=800)・大文字(a.JPG)も画像として判定する
+        if is_image_url(href):
+            img_tags.append(href)
+    return _dedupe(img_tags)
+
+
+def web_P_imgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`//p/img/@src` を絶対URLで返す。"""
+    img_tags: list[str] = []
+    tree = _tree_of(url, tree)
+    try:
+        for src in tree.xpath("//p/img/@src"):
+            img_tags.append(resolve_img_url(url, src))
+    except Exception:
+        logger.warning("web_P_imgsrc failed: %s", url, exc_info=True)
+    return _dedupe(img_tags)
+
+
+def detaSlider(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`//img/@data-src` を返す。
+
+    既知の制限: 他の関数と異なり、相対URLを絶対化しない(旧 image_scraper.py の挙動を維持)。
+    """
+    img_tags: list[str] = []
+    tree = _tree_of(url, tree)
+    try:
+        for src in tree.xpath("//img/@data-src"):
+            img_tags.append(src)
+    except Exception:
+        logger.warning("detaSlider failed: %s", url, exc_info=True)
+    return _dedupe(img_tags)
+
+
+def img_web_Aimgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`//a/img/@src` を絶対URLで返す。"""
+    img_tags: list[str] = []
+    tree = _tree_of(url, tree)
+    try:
+        for src in tree.xpath("//a/img/@src"):
+            img_tags.append(resolve_img_url(url, src))
+    except Exception:
+        logger.warning("img_web_Aimgsrc failed: %s", url, exc_info=True)
+    return _dedupe(img_tags)
+
+
+def SurDeep_imgthread(url: str) -> list[str]:
+    """1ページから5種類の抽出を並列実行し、重複を除いて統合する。ページ取得は1回だけ。"""
+    img_surfacelist: list[str] = []
+    a_href_imglist: list[str] = []
+    a_img_srclist: list[str] = []
+    p_img_list: list[str] = []
+    slide_list: list[str] = []
+
+    # ページの取得とパースは1回だけ行い、各スクレイピング関数へ共有する
+    tree = fetch_tree(url)
+
+    # 結果リストは順序を固定して結合する(スレッドの完了順に依存させない)
+    jobs = [
+        (img_surfacelist, img_web_surfaceList),
+        (a_href_imglist, img_web_AHREFsrc),
+        (a_img_srclist, img_web_Aimgsrc),
+        (p_img_list, web_P_imgsrc),
+        (slide_list, detaSlider),
+    ]
+    threads = [threading.Thread(target=lambda out=out, func=func: out.extend(func(url, tree))) for out, func in jobs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    return _dedupe(img_surfacelist + a_href_imglist + a_img_srclist + p_img_list + slide_list)

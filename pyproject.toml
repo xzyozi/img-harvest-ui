@@ -4,17 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 # プロジェクト固有の情報（ここだけ書き換えればOK）
-name = "my-awesome-project"  
+name = "img-harvest-ui"
 version = "0.1.0"
-description = "A modern Python project template"
+description = "Web上の画像URLを収集し、スライドショーで閲覧するデスクトップアプリ"
 readme = "README.md"
 requires-python = ">=3.10"
 
 # 必須のパッケージ
 dependencies = [
-    # 例: "requests>=2.31.0",
-    # 例: "pydantic>=2.0.0"
+    "requests>=2.31.0",
+    "lxml>=5.0.0",
 ]
+
+# フラットレイアウトで docs/ や templates/ などが並ぶため、パッケージを明示する
+# (自動検出は "Multiple top-level packages" で失敗する)
+[tool.setuptools]
+packages = ["scraper"]
 
 [project.optional-dependencies]
 # 開発・テスト環境専用のパッケージ（uv sync --extra dev で導入）
@@ -61,7 +66,7 @@ ignore = []
 
 [tool.ruff.lint.isort]
 # 自分のプロジェクトのパッケージ名を指定（自動ソート時にローカルパッケージとして認識させるため）
-# known-first-party = ["app"]
+known-first-party = ["scraper"]
 force-sort-within-sections = true
 
 # ==========================================
@@ -106,6 +111,7 @@ exclude = [
 # ==========================================
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 python_files = ["test_*.py"]
 addopts = "-v --tb=short"
 
