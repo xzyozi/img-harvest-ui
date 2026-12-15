@@ -6,6 +6,7 @@ Tk() の生成と破棄を同じプロセスで繰り返すと、Windows で
 """
 
 from collections.abc import Callable, Iterator
+import os
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -16,6 +17,8 @@ import pytest
 from app.storage.settings import Settings
 from app.ui.main_window import MainWindow
 
+REQUIRE_UI_TESTS_ENV = "REQUIRE_UI_TESTS"  # "1" のとき、tkinter を初期化できなければスキップせず失敗にする
+
 URLS = ["https://example.com/1.png", "https://example.com/2.png", "https://example.com/3.png"]
 
 WindowFactory = Callable[..., MainWindow]
@@ -23,13 +26,38 @@ WindowFactory = Callable[..., MainWindow]
 
 @pytest.fixture(scope="module")
 def shared_root() -> Iterator[tk.Tk]:
-    try:
-        tk_root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"tkinter を初期化できない: {exc}")
+    tk_root = _create_root()
     tk_root.withdraw()
     yield tk_root
     tk_root.destroy()
+
+
+def _create_root() -> tk.Tk:
+    """Tk のルートを作る。初期化できない場合は、環境変数 REQUIRE_UI_TESTS=1 なら失敗、それ以外はスキップ。"""
+    try:
+        return tk.Tk()
+    except tk.TclError as exc:
+        if os.environ.get(REQUIRE_UI_TESTS_ENV) == "1":
+            pytest.fail(f"画面テストが必須の環境で tkinter を初期化できない: {exc}")
+        pytest.skip(f"tkinter を初期化できない: {exc}")
+
+
+def _raise_tcl_error() -> tk.Tk:
+    raise tk.TclError("no display")
+
+
+def test_create_root_skips_when_tk_unavailable_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(REQUIRE_UI_TESTS_ENV, raising=False)
+    monkeypatch.setattr(tk, "Tk", _raise_tcl_error)
+    with pytest.raises(pytest.skip.Exception):
+        _create_root()
+
+
+def test_create_root_fails_when_ui_tests_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(REQUIRE_UI_TESTS_ENV, "1")
+    monkeypatch.setattr(tk, "Tk", _raise_tcl_error)
+    with pytest.raises(pytest.fail.Exception, match="必須"):
+        _create_root()
 
 
 @pytest.fixture
