@@ -38,7 +38,6 @@ class Settings:
     max_image_mb: int = _HTTP.max_image_bytes // _MB
     page_interval_sec: float = _HTTP.page_interval_sec
     send_referer: bool = _HTTP.send_referer
-    ca_bundle: str = _HTTP.ca_bundle
     # [logging]
     log_level: str = "INFO"
     log_to_file: bool = True
@@ -52,7 +51,6 @@ class Settings:
             max_image_bytes=self.max_image_mb * _MB,
             page_interval_sec=self.page_interval_sec,
             send_referer=self.send_referer,
-            ca_bundle=self.ca_bundle,
         )
 
 
@@ -67,7 +65,6 @@ _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "max_image_mb": ("http", "max_image_mb", "positive_int"),
     "page_interval_sec": ("http", "page_interval", "non_negative_float"),
     "send_referer": ("http", "send_referer", "bool"),
-    "ca_bundle": ("http", "ca_bundle", "ca_bundle"),
     "log_level": ("logging", "level", "log_level"),
     "log_to_file": ("logging", "to_file", "bool"),
 }
@@ -94,11 +91,6 @@ def _read(parser: configparser.ConfigParser, section: str, key: str, kind: str) 
         if text.upper() not in LOG_LEVELS:
             raise ValueError(f"{'/'.join(LOG_LEVELS)} のいずれかが必要")
         return text.upper()
-    if kind == "ca_bundle":
-        # 空なら既定の証明書。指定があれば、実在するファイルであること(存在しないパスのままだと全通信が失敗する)
-        if text and not Path(text).expanduser().is_file():
-            raise ValueError(f"証明書ファイルが見つからない: {Path(text).name}")
-        return str(Path(text).expanduser()) if text else ""
     if kind == "header_text":
         # HTTP ヘッダーに入れるため、ASCII の印字可能文字だけを許す(改行の混入と、送信時の文字コードエラーを防ぐ)
         if not text or not text.isascii() or not text.isprintable():
