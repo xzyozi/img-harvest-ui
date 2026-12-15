@@ -42,3 +42,6 @@ Thumbs.db
 
 # tmp_script
 tmp_script/*
+
+# 実行時データ(設定・ブックマーク・履歴)
+data/
