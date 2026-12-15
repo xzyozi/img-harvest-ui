@@ -61,6 +61,12 @@ def _common_options() -> argparse.ArgumentParser:
         help="ログを DEBUG にする(標準エラーと data/logs/app.log)",
     )
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="結果を JSON で出す")
+    common.add_argument(
+        "--include-svg",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="SVG の画像も収集結果に含める(既定では除く。設定 [collect] include_svg でも指定できる)",
+    )
     return common
 
 
@@ -83,7 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("urls", nargs="+", metavar="URL", help="http:// または https:// で始まる URL")
     collect.add_argument("--limit", type=int, metavar="N", help="表示する URL を先頭 N 件にする(件数は全体を表示)")
     collect.add_argument(
-        "--verify", type=int, default=0, metavar="N", help="先頭 N 枚を実際に取得して、読み込めるか確認する"
+        "--verify",
+        type=int,
+        default=0,
+        metavar="N",
+        help="収集結果から等間隔に N 枚を実際に取得して、読み込めるか確認する(先頭のロゴなどに偏らないため)",
     )
 
     inspect = sub.add_parser(
@@ -103,16 +113,41 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any], text_lines: list[st
         print("\n".join(text_lines))
 
 
+def pick_evenly(items: list[str], count: int) -> list[tuple[int, str]]:
+    """items から等間隔に count 件を選ぶ。(1始まりの位置, 要素) のリストを返す。先頭と末尾を含む。
+
+    count が 1 なら先頭だけ。count が items 以上なら、すべて。
+    """
+    total = len(items)
+    if count <= 0 or total == 0:
+        return []
+    if count >= total:
+        return list(enumerate(items, start=1))
+    if count == 1:
+        return [(1, items[0])]
+    # 整数の切り捨てで位置を決める(round() は偶数丸めで、結果が分かりにくいため)。先頭は 0、末尾は total - 1 になる
+    indexes = [i * (total - 1) // (count - 1) for i in range(count)]
+    return [(index + 1, items[index]) for index in indexes]
+
+
 def _verify(urls: list[str], count: int, referer: str) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    for url in urls[:count]:
+    for position, url in pick_evenly(urls, count):
         try:
             image = load_image(url, referer)
         except Exception as exc:
             logger.debug("verify failed: %s", safe_url(url), exc_info=True)
-            results.append({"url": url, "ok": False, "error": type(exc).__name__, "message": describe_error(exc)})
+            results.append(
+                {
+                    "no": position,
+                    "url": url,
+                    "ok": False,
+                    "error": type(exc).__name__,
+                    "message": describe_error(exc),
+                }
+            )
         else:
-            results.append(_image_result(url, image))
+            results.append({"no": position, **_image_result(url, image)})
     return results
 
 
@@ -136,7 +171,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     try:
-        collected = SurDeep_imgthread(urls[0]) if len(urls) == 1 else img_webS_srcList(urls)
+        collected = (
+            SurDeep_imgthread(urls[0], include_svg=args.include_svg)
+            if len(urls) == 1
+            else img_webS_srcList(urls, include_svg=args.include_svg)
+        )
     except Exception as exc:
         log_failure("collect", exc)
         print(f"error: {describe_error(exc)}", file=sys.stderr)
@@ -151,12 +190,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if len(shown) < len(collected):
         lines.append(f"      ... 他 {len(collected) - len(shown)} 件")
     if verified:
-        lines.append(f"検証: 先頭 {len(verified)} 枚を取得")
+        lines.append(f"検証: 全 {len(collected)} 件から等間隔に {len(verified)} 枚を取得")
         for item in verified:
+            where = f"[{item['no']:>4}]"
             if item["ok"]:
-                lines.append(f"  OK    {item['width']}x{item['height']} {item['format']}  {safe_url(item['url'])}")
+                lines.append(
+                    f"  OK    {where} {item['width']}x{item['height']} {item['format']}  {safe_url(item['url'])}"
+                )
             else:
-                lines.append(f"  FAIL  {item['error']}: {item['message']}  {safe_url(item['url'])}")
+                lines.append(f"  FAIL  {where} {item['error']}: {item['message']}  {safe_url(item['url'])}")
     _emit(args, payload, lines)
 
     if not collected:
@@ -172,13 +214,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     try:
         tree = fetch_tree(url)
-        collected = set(SurDeep_imgthread(url))
+        collected = set(SurDeep_imgthread(url, include_svg=args.include_svg))
     except Exception as exc:
         log_failure("inspect", exc)
         print(f"error: {describe_error(exc)}", file=sys.stderr)
         return EXIT_FAILED
 
-    reports = inspect_tree(url, tree)
+    reports = inspect_tree(url, tree, include_svg=args.include_svg)
     rows: list[dict[str, Any]] = []
     lines = [f"調査: {safe_url(url)}  収集できた画像URL: {len(collected)} 件", ""]
     lines.append(f"{'書き方':<44} {'見つかった':>6} {'収集済み':>6} {'未収集':>6}")
@@ -218,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.json = getattr(args, "json", False)
 
     settings = load_settings(args.config)
+    args.include_svg = getattr(args, "include_svg", False) or settings.include_svg
     configure_logging(
         "DEBUG" if args.verbose else settings.log_level, DEFAULT_LOG_DIR if settings.log_to_file else None
     )

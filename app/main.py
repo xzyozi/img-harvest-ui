@@ -1,11 +1,13 @@
 """エントリーポイント。`uv run python -m app.main` で起動する。"""
 
+from functools import partial
 import logging
 import tkinter as tk
 
 from app.logging_setup import configure_logging
 from app.storage.settings import DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, load_settings
 from app.ui.main_window import MainWindow
+from scraper import SurDeep_imgthread
 from scraper.http_client import configure as configure_http
 
 logger = logging.getLogger(__name__)
@@ -20,7 +22,7 @@ def main() -> None:
     )
 
     root = tk.Tk()
-    MainWindow(root, settings)
+    MainWindow(root, settings, collect=partial(SurDeep_imgthread, include_svg=settings.include_svg))
     root.mainloop()
     logger.info("stopped")
 

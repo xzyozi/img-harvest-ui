@@ -24,7 +24,8 @@ from scraper.http_client import (
     is_allowed_by_robots,
     safe_url,
 )
-from scraper.url_resolve import is_image_url, resolve_img_url
+from scraper.srcset import best_candidate
+from scraper.url_resolve import is_image_url, is_svg_url, resolve_img_url
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ def _wait_before(url: str) -> float:
     return max(get_config().page_interval_sec, crawl_delay_for(url) or 0.0)
 
 
-def img_webS_srcList(urls: list[str]) -> list[str]:
+def img_webS_srcList(urls: list[str], *, include_svg: bool = False) -> list[str]:
     """複数URLに対する `//img/@src` を統合して返す。
 
     - 自動で連続取得するため、robots.txt で許可されていない URL は取得せず、ログに残して飛ばす
@@ -116,16 +117,19 @@ def img_webS_srcList(urls: list[str]) -> list[str]:
                 logger.debug("img_webS_srcList: %d images from %s", len(found), safe_url(url))
                 img_tags.extend(found)
 
+    result, svg_excluded = _finalize(img_tags, include_svg)
     logger.info(
         "img_webS_srcList: %d pages (%d skipped), %d image URLs, %.0fms",
         len(urls),
         len(errors),
-        len(set(img_tags)),
+        len(result),
         (time.perf_counter() - started) * 1000,
     )
+    if svg_excluded:
+        logger.info("img_webS_srcList: excluded %d SVG images (set include_svg to keep them)", svg_excluded)
     if urls and len(errors) == len(urls):
         raise errors[0]
-    return _dedupe(img_tags)
+    return result
 
 
 def img_web_AHREFsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]:
@@ -178,13 +182,75 @@ def img_web_Aimgsrc(url: str, tree: html.HtmlElement | None = None) -> list[str]
     return _dedupe(img_tags)
 
 
-def SurDeep_imgthread(url: str) -> list[str]:
-    """1ページから5種類の抽出を並列実行し、重複を除いて統合する。ページ取得は1回だけ。"""
+def _srcset_values(tree: html.HtmlElement) -> list[tuple[str, str | None]]:
+    """tree 内の srcset を持つ要素について、(srcset の値, その要素の src) を返す。img と picture 内の source が対象。
+
+    遅延読み込みのサイトでは、srcset にプレースホルダー、data-srcset に本物の候補を入れることがある。
+    両方ある場合は、候補を結合して扱い、その中から最大のものを選べるようにする。
+    """
+    pairs: list[tuple[str, str | None]] = []
+    for img in tree.xpath("//img[@srcset or @data-srcset]"):
+        combined = ", ".join(filter(None, (img.get("srcset"), img.get("data-srcset"))))
+        pairs.append((combined, img.get("src")))
+    for source in tree.xpath("//source[@srcset]"):
+        pairs.append((source.get("srcset") or "", None))
+    return pairs
+
+
+def img_srcset(url: str, tree: html.HtmlElement | None = None) -> list[str]:
+    """`<img srcset>`、`<img data-srcset>`、`<source srcset>` から、要素ごとに最大の画像を1つずつ絶対URLで返す。
+
+    同じ画像の複数サイズが並ぶため、候補のうち最大のものだけを採る(幅記述子を優先。scraper.srcset を参照)。
+    """
+    tree = _tree_of(url, tree)
+    best: list[str] = []
+    try:
+        for value, _src in _srcset_values(tree):
+            candidate = best_candidate(value)
+            if candidate is not None:
+                best.append(candidate)
+        resolved = _resolve_all(_base_of(url, tree), best)
+    except Exception:
+        logger.warning("img_srcset failed: %s", safe_url(url), exc_info=True)
+        return []
+    return _dedupe(resolved)
+
+
+def _superseded_src_urls(url: str, tree: html.HtmlElement) -> set[str]:
+    """srcset から最大の画像が取れる <img> の src(多くは小さい版)の URL。最大の候補と同じ URL は含めない。"""
+    base = _base_of(url, tree)
+    superseded: set[str] = set()
+    for value, src in _srcset_values(tree):
+        candidate = best_candidate(value)
+        if candidate is None or not src:
+            continue
+        best_url = resolve_img_url(base, candidate)
+        src_url = resolve_img_url(base, src)
+        if best_url is not None and src_url is not None and src_url != best_url:
+            superseded.add(src_url)
+    return superseded
+
+
+def _finalize(urls: list[str], include_svg: bool) -> tuple[list[str], int]:
+    """重複を除き、SVG を除く(include_svg=False のとき)。(結果, 除いた SVG の件数) を返す。"""
+    unique = _dedupe(urls)
+    if include_svg:
+        return unique, 0
+    kept = [item for item in unique if not is_svg_url(item)]
+    return kept, len(unique) - len(kept)
+
+
+def SurDeep_imgthread(url: str, *, include_svg: bool = False) -> list[str]:
+    """1ページから5種類の抽出を並列実行し、重複を除いて統合する。ページ取得は1回だけ。
+
+    SVG は、Pillow で読めず、ロゴやアイコンが大半のため、既定では結果から除く(include_svg=True で含める)。
+    """
     img_surfacelist: list[str] = []
     a_href_imglist: list[str] = []
     a_img_srclist: list[str] = []
     p_img_list: list[str] = []
     slide_list: list[str] = []
+    srcset_list: list[str] = []
 
     # ページの取得とパースは1回だけ行い、各スクレイピング関数へ共有する
     started = time.perf_counter()
@@ -197,6 +263,7 @@ def SurDeep_imgthread(url: str) -> list[str]:
         (a_img_srclist, img_web_Aimgsrc),
         (p_img_list, web_P_imgsrc),
         (slide_list, detaSlider),
+        (srcset_list, img_srcset),
     ]
     threads = [threading.Thread(target=lambda out=out, func=func: out.extend(func(url, tree))) for out, func in jobs]
     for thread in threads:
@@ -204,10 +271,20 @@ def SurDeep_imgthread(url: str) -> list[str]:
     for thread in threads:
         thread.join()
 
-    merged = _dedupe(img_surfacelist + a_href_imglist + a_img_srclist + p_img_list + slide_list)
+    # srcset から最大の画像が取れる <img> の src(小さい版)は、同じ写真の重複になるため除く
+    superseded = _superseded_src_urls(url, tree)
+    merged, svg_excluded = _finalize(
+        [
+            item
+            for item in img_surfacelist + a_href_imglist + a_img_srclist + p_img_list + slide_list
+            if item not in superseded
+        ]
+        + srcset_list,
+        include_svg,
+    )
     # 取りこぼしの調査用に、抽出方法ごとの件数を出す(#21)
     logger.info(
-        "SurDeep_imgthread: %s -> %d image URLs (img=%d a_href=%d a_img=%d p_img=%d data_src=%d) %.0fms",
+        "SurDeep_imgthread: %s -> %d image URLs (img=%d a_href=%d a_img=%d p_img=%d data_src=%d srcset=%d) %.0fms",
         safe_url(url),
         len(merged),
         len(img_surfacelist),
@@ -215,8 +292,13 @@ def SurDeep_imgthread(url: str) -> list[str]:
         len(a_img_srclist),
         len(p_img_list),
         len(slide_list),
+        len(srcset_list),
         (time.perf_counter() - started) * 1000,
     )
+    if superseded:
+        logger.info("SurDeep_imgthread: dropped %d smaller <img src> variants that srcset supersedes", len(superseded))
+    if svg_excluded:
+        logger.info("SurDeep_imgthread: excluded %d SVG images (set include_svg to keep them)", svg_excluded)
     if not merged:
         logger.info("SurDeep_imgthread: no images found. page has %d <img> elements", len(tree.xpath("//img")))
     return merged

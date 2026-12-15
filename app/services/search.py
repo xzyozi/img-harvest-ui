@@ -26,6 +26,10 @@ def describe_error(exc: Exception) -> str:
         return "タイムアウトしました。時間をおいて再試行してください。"
     if isinstance(exc, requests.HTTPError):
         status = exc.response.status_code if exc.response is not None else None
+        if status == 403:
+            return "サイトが取得を拒否しました(HTTP 403)。自動での取得が許可されていない可能性があります。"
+        if status == 429:
+            return "アクセスが多すぎるため、サイトが制限しました(HTTP 429)。時間をおいて再試行してください。"
         return f"サーバーがエラーを返しました(HTTP {status})。" if status else "サーバーがエラーを返しました。"
     if isinstance(exc, requests.exceptions.SSLError):
         # SSLError は ConnectionError の子クラスのため、先に判定する

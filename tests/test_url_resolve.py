@@ -1,6 +1,6 @@
 import pytest
 
-from scraper.url_resolve import IMG_STYLE, is_image_url, resolve_img_url
+from scraper.url_resolve import IMG_STYLE, is_image_url, is_svg_url, resolve_img_url
 
 BASE = "https://example.com/dir/page.html"
 
@@ -26,6 +26,62 @@ def test_resolve_img_url(src: str, expected: str) -> None:
 def test_resolve_img_url_returns_none_for_empty_or_fragment_only(src: str) -> None:
     # urljoin は空文字・# だけの src に対して base_url(ページ自身)を返してしまう
     assert resolve_img_url(BASE, src) is None
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "data:image/gif;base64,R0lGODlhAQABAAAAACw=",  # 遅延読み込みのプレースホルダー
+        "data:image/svg+xml,%3Csvg%3E%3C/svg%3E",
+        "javascript:void(0)",
+        "blob:https://example.com/1234",
+        "mailto:a@example.com",
+        "tel:+81000000000",
+        "ftp://example.com/a.jpg",
+        "file:///C:/a.jpg",
+        "about:blank",
+        "  DATA:image/png;base64,AAAA  ",  # 大文字・前後の空白
+    ],
+)
+def test_resolve_img_url_returns_none_for_schemes_that_cannot_be_fetched(src: str) -> None:
+    assert resolve_img_url(BASE, src) is None
+
+
+@pytest.mark.parametrize("src", ["https://example.com/a.jpg", "http://example.com/a.jpg", "//cdn.example.net/a.jpg", "a.jpg"])
+def test_resolve_img_url_keeps_http_and_https(src: str) -> None:
+    resolved = resolve_img_url(BASE, src)
+    assert resolved is not None
+    assert resolved.startswith(("http://", "https://"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/logo.svg",
+        "https://example.com/LOGO.SVG",
+        "https://example.com/logo.svg?v=3",
+        "https://example.com/logo.svg#icon",
+        "https://example.com/logo.svgz",
+        "https://example.com/a/b.c/logo.svg",
+    ],
+)
+def test_is_svg_url_detects_svg_by_path_extension(url: str) -> None:
+    assert is_svg_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/photo.jpg",
+        "https://example.com/svg",  # 拡張子ではない
+        "https://example.com/svg/photo.png",  # ディレクトリ名
+        "https://example.com/photo.png?format=svg",  # クエリ側にだけある
+        "https://example.com/photo.svg.png",
+        "",
+    ],
+)
+def test_is_svg_url_ignores_non_svg(url: str) -> None:
+    assert not is_svg_url(url)
 
 
 @pytest.mark.parametrize("ext", IMG_STYLE)
