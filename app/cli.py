@@ -19,7 +19,7 @@ from PIL import Image
 
 from app.logging_setup import configure_logging
 from app.services.image_loader import load_image
-from app.services.search import describe_error, validate_search_url
+from app.services.search import describe_error, log_failure, validate_search_url
 from app.storage.settings import DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, load_settings
 from scraper import SurDeep_imgthread, img_webS_srcList
 from scraper.diagnostics import inspect_tree
@@ -41,25 +41,44 @@ EXIT_CODES_HELP = (
 )
 
 
+def _common_options() -> argparse.ArgumentParser:
+    """メインとサブコマンドの両方で使う共通オプション。
+
+    `cli --json collect URL` と `cli collect URL --json` の、どちらの書き方も許す。
+
+    既定値は SUPPRESS にする。サブコマンド側の既定値が、メイン側で指定した値を上書きしないようにするため。
+    実際の既定値は main() で補う。
+    """
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config", type=Path, default=argparse.SUPPRESS, help="設定ファイル(INI)。既定: data/config.ini"
+    )
+    common.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="ログを DEBUG にする(標準エラーと data/logs/app.log)",
+    )
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="結果を JSON で出す")
+    return common
+
+
 def build_parser() -> argparse.ArgumentParser:
+    common = _common_options()
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
         description="画像URLの収集と検証を、画面なしで行う。",
         epilog=EXIT_CODES_HELP,
+        parents=[common],
     )
-    parser.add_argument(
-        "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="設定ファイル(INI)。既定: data/config.ini"
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="ログを DEBUG にする(標準エラーと data/logs/app.log)"
-    )
-    parser.add_argument("--json", action="store_true", help="結果を JSON で出す")
     sub = parser.add_subparsers(dest="command", required=True)
 
     collect = sub.add_parser(
         "collect",
         help="画像URLを収集する",
         description="URL が1つなら1ページを収集する。複数なら、robots.txt を確認しながら順に取得する。",
+        parents=[common],
     )
     collect.add_argument("urls", nargs="+", metavar="URL", help="http:// または https:// で始まる URL")
     collect.add_argument("--limit", type=int, metavar="N", help="表示する URL を先頭 N 件にする(件数は全体を表示)")
@@ -71,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
         "inspect",
         help="ページ内の画像の書き方ごとに、収集の取りこぼしを調べる",
         description="srcset や data-original など、収集していない書き方の画像を見つける(#21)。",
+        parents=[common],
     )
     inspect.add_argument("url", metavar="URL")
     return parser
@@ -118,7 +138,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     try:
         collected = SurDeep_imgthread(urls[0]) if len(urls) == 1 else img_webS_srcList(urls)
     except Exception as exc:
-        logger.warning("collect failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        log_failure("collect", exc)
         print(f"error: {describe_error(exc)}", file=sys.stderr)
         return EXIT_FAILED
 
@@ -154,7 +174,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         tree = fetch_tree(url)
         collected = set(SurDeep_imgthread(url))
     except Exception as exc:
-        logger.warning("inspect failed: %s: %s", type(exc).__name__, exc, exc_info=True)
+        log_failure("inspect", exc)
         print(f"error: {describe_error(exc)}", file=sys.stderr)
         return EXIT_FAILED
 
@@ -192,6 +212,10 @@ def _use_utf8_when_piped() -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     _use_utf8_when_piped()
     args = build_parser().parse_args(argv)
+    # 共通オプションの既定値(SUPPRESS にしているため、指定がなければ属性自体がない)
+    args.config = getattr(args, "config", DEFAULT_CONFIG_PATH)
+    args.verbose = getattr(args, "verbose", False)
+    args.json = getattr(args, "json", False)
 
     settings = load_settings(args.config)
     configure_logging(

@@ -158,6 +158,35 @@ def test_invalid_user_agent_falls_back_to_default(tmp_path: Path, user_agent: st
     assert loaded.user_agent == Settings().user_agent
 
 
+def test_ca_bundle_is_used_when_the_file_exists(tmp_path: Path) -> None:
+    pem = tmp_path / "corp-root.pem"
+    pem.write_text("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    loaded = load_settings(_write(tmp_path / "c.ini", f"[http]\nca_bundle = {pem}\n"))
+    assert loaded.ca_bundle == str(pem)
+    assert loaded.http_config().ca_bundle == str(pem)
+
+
+def test_ca_bundle_defaults_to_empty_meaning_the_standard_certificates(tmp_path: Path) -> None:
+    assert Settings().ca_bundle == ""
+    assert load_settings(_write(tmp_path / "c.ini", "[http]\nca_bundle =\n")).ca_bundle == ""
+
+
+def test_missing_ca_bundle_file_falls_back_to_default_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """存在しないパスのまま使うと、すべての通信が失敗するため、既定の証明書に戻す。"""
+    with caplog.at_level(logging.WARNING, logger="app.storage.settings"):
+        loaded = load_settings(_write(tmp_path / "c.ini", f"[http]\nca_bundle = {tmp_path / 'nothing.pem'}\n"))
+    assert loaded.ca_bundle == ""
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("ca_bundle" in message and "nothing.pem" in message for message in messages)
+    assert not any(str(tmp_path) in message for message in messages)  # ログには、ファイル名だけを出す(絶対パスを出さない)
+
+
+def test_ca_bundle_must_be_a_file_not_a_directory(tmp_path: Path) -> None:
+    assert load_settings(_write(tmp_path / "c.ini", f"[http]\nca_bundle = {tmp_path}\n")).ca_bundle == ""
+
+
 def test_invalid_log_level_falls_back_to_default(tmp_path: Path) -> None:
     assert load_settings(_write(tmp_path / "c.ini", "[logging]\nlevel = verbose\n")).log_level == "INFO"
 

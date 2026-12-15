@@ -183,8 +183,24 @@ def test_get_applies_user_agent_timeout_and_streaming(monkeypatch: pytest.Monkey
             "headers": {"User-Agent": "my-agent/1.0", "Referer": "https://r.example/"},
             "timeout": (3, 7),
             "stream": True,
+            "verify": True,
         }
     ]
+
+
+def test_get_verifies_certificates_by_default_and_never_disables_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _FakeSession()
+    monkeypatch.setattr(http_client, "_session", lambda: session)
+    REAL_GET("https://example.com/")
+    assert session.calls[0]["verify"] is True  # False にはならない
+
+
+def test_get_uses_the_configured_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_client.configure(HttpConfig(ca_bundle="corp-root.pem"))
+    session = _FakeSession()
+    monkeypatch.setattr(http_client, "_session", lambda: session)
+    REAL_GET("https://example.com/")
+    assert session.calls[0]["verify"] == "corp-root.pem"
 
 
 def test_get_uses_default_user_agent_that_names_the_product() -> None:

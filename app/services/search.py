@@ -1,11 +1,14 @@
 """検索入力の検証と、通信エラーの利用者向けメッセージ。UI に依存しない。"""
 
+import logging
 from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 import requests
 
 from scraper.http_client import FetchError
+
+logger = logging.getLogger(__name__)
 
 
 def validate_search_url(text: str) -> str | None:
@@ -24,6 +27,12 @@ def describe_error(exc: Exception) -> str:
     if isinstance(exc, requests.HTTPError):
         status = exc.response.status_code if exc.response is not None else None
         return f"サーバーがエラーを返しました(HTTP {status})。" if status else "サーバーがエラーを返しました。"
+    if isinstance(exc, requests.exceptions.SSLError):
+        # SSLError は ConnectionError の子クラスのため、先に判定する
+        return (
+            "証明書を検証できませんでした。社内ネットワークなどで通信が中継されている場合は、"
+            "設定 [http] ca_bundle に、その証明書(PEM 形式)のファイルを指定してください。"
+        )
     if isinstance(exc, requests.ConnectionError):
         return "サーバーに接続できませんでした。"
     if isinstance(exc, FetchError):
@@ -35,3 +44,14 @@ def describe_error(exc: Exception) -> str:
     if isinstance(exc, UnidentifiedImageError):
         return "画像として読み込めませんでした(形式を判別できません)。"
     return f"{type(exc).__name__}: {exc}"
+
+
+def log_failure(action: str, exc: Exception) -> None:
+    """通信などの失敗をログに残す。
+
+    ありふれた失敗(接続できない、HTTP エラーなど)で長いスタックトレースを出さないよう、警告は1行にする。
+    スタックトレースは、DEBUG が有効なときだけ付ける(調査用)。
+    """
+    logger.warning("%s failed: %s (%s)", action, describe_error(exc), type(exc).__name__)
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("%s failure detail", action, exc_info=exc)

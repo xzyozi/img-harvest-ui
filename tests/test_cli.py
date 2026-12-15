@@ -84,6 +84,53 @@ def test_collect_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
     assert payload == {"sources": [URL], "count": 3, "urls": IMAGES, "verify": []}
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("--json", "collect", URL),  # サブコマンドの前
+        ("collect", URL, "--json"),  # サブコマンドの後ろ(URL の後)
+        ("collect", "--json", URL),  # サブコマンドの直後
+    ],
+)
+def test_common_options_are_accepted_before_and_after_the_subcommand(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]
+) -> None:
+    _fake_collect(monkeypatch, IMAGES)
+    assert _run(*argv) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["count"] == 3
+
+
+def test_common_options_are_accepted_after_inspect_too(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_inspect(monkeypatch)
+    assert _run("inspect", URL, "--json") == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["collected"] == 2
+
+
+def test_verbose_after_the_subcommand_sets_debug_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_collect(monkeypatch, IMAGES)
+    _run("collect", URL, "-v")
+    assert logging.getLogger().level == logging.DEBUG
+
+
+def test_option_given_before_the_subcommand_is_not_overridden_by_defaults(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """メイン側で指定した値を、サブコマンド側の既定値が上書きしない。"""
+    _fake_collect(monkeypatch, IMAGES)
+    cli.main(["--json", "-v", "--config", "no-such-file.ini", "collect", URL])
+    assert json.loads(capsys.readouterr().out)["count"] == 3
+    assert logging.getLogger().level == logging.DEBUG
+
+
+def test_options_default_when_not_given(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake_collect(monkeypatch, IMAGES)
+    cli.main(["collect", URL])  # --config も --json も -v も指定しない
+    assert "収集: 3 件" in capsys.readouterr().out  # テキスト出力
+    assert logging.getLogger().level != logging.DEBUG
+
+
 def test_collect_limit_shows_first_n_but_reports_total(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -38,6 +38,7 @@ class HttpConfig:
     max_image_bytes: int = 30 * _MB  # 画像の応答サイズの上限
     page_interval_sec: float = 1.0  # 複数ページを連続取得するときの待機秒数
     send_referer: bool = True  # 画像取得時に、収集元ページを Referer に付ける
+    ca_bundle: str = ""  # 証明書(PEM)のファイルパス。空なら requests 既定の証明書を使う(社内プロキシなどで指定する)
 
 
 class FetchError(Exception):
@@ -105,7 +106,13 @@ def _get(url: str, headers: dict[str, str] | None = None) -> requests.Response:
     """GET する。本文は読まない(stream)。User-Agent とタイムアウトは設定から決める。"""
     config = get_config()
     merged = {"User-Agent": config.user_agent, **(headers or {})}
-    return _session().get(url, headers=merged, timeout=(config.connect_timeout, config.read_timeout), stream=True)
+    return _session().get(
+        url,
+        headers=merged,
+        timeout=(config.connect_timeout, config.read_timeout),
+        stream=True,
+        verify=config.ca_bundle or True,  # 空なら既定の証明書で検証する(検証を無効にはしない)
+    )
 
 
 def _read_body(response: requests.Response, max_bytes: int, *, truncate: bool = False) -> bytes:

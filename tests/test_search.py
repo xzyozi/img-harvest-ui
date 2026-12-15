@@ -1,8 +1,10 @@
+import logging
+
 from PIL import Image, UnidentifiedImageError
 import pytest
 import requests
 
-from app.services.search import describe_error, validate_search_url
+from app.services.search import describe_error, log_failure, validate_search_url
 from scraper.http_client import (
     DisallowedByRobotsError,
     EmptyResponseError,
@@ -58,6 +60,14 @@ def test_describe_error_connection() -> None:
     assert "接続できません" in describe_error(requests.ConnectionError())
 
 
+def test_describe_error_ssl_certificate_error_explains_the_remedy() -> None:
+    """SSLError は ConnectionError の子クラスだが、「接続できない」とは別の原因と対処を示す。"""
+    message = describe_error(requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED"))
+    assert "証明書" in message
+    assert "ca_bundle" in message
+    assert "接続できません" not in message
+
+
 def test_describe_error_other_includes_type_and_message() -> None:
     assert describe_error(ValueError("bad")) == "ValueError: bad"
 
@@ -84,3 +94,45 @@ def test_describe_error_undecodable_image() -> None:
 
 def test_describe_error_decompression_bomb() -> None:
     assert "大きすぎる" in describe_error(Image.DecompressionBombError("too many pixels"))
+
+
+# --- log_failure ---
+
+
+def _failing_connection() -> requests.ConnectionError:
+    try:
+        raise OSError("connection refused")
+    except OSError as cause:
+        error = requests.ConnectionError("HTTPConnectionPool(host='x', port=1): Max retries exceeded ...")
+        error.__cause__ = cause
+        return error
+
+
+def test_log_failure_is_a_single_readable_line_by_default(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="app.services.search"):
+        log_failure("collect", _failing_connection())
+
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None  # スタックトレースを付けない
+    message = record.getMessage()
+    assert "collect failed" in message
+    assert "サーバーに接続できませんでした" in message  # 利用者向けの説明
+    assert "ConnectionError" in message  # 型名は残す
+    assert "HTTPConnectionPool" not in message  # requests 内部の長い文字列は出さない
+
+
+def test_log_failure_adds_the_stack_trace_only_at_debug_level(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG, logger="app.services.search"):
+        log_failure("collect", _failing_connection())
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    details = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is None
+    assert len(details) == 1
+    assert details[0].exc_info is not None  # 調査用に、原因の例外が残る
+    logged = details[0].exc_info[1]
+    assert logged is not None
+    assert "connection refused" in repr(logged.__cause__)
