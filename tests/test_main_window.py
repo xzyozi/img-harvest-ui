@@ -595,3 +595,76 @@ def test_arrow_keys_do_not_navigate_while_the_image_url_is_focused(
     monkeypatch.setattr(window.root, "focus_get", lambda: None)
     window._on_key(lambda: calls.append("moved"))
     assert calls == ["moved"]
+
+
+# --- 外部ブラウザで開く ---
+
+
+def _window_with_opener(
+    make_window: WindowFactory, opened: list[str], result: bool = True
+) -> MainWindow:
+    def opener(url: str) -> bool:
+        opened.append(url)
+        return result
+
+    window = make_window(
+        collect=lambda url: URLS,
+        image_loader=lambda url, referer: Image.new("RGB", (40, 30), "blue"),
+        autoplay=AutoPlay(base_ms=0, step_ms=20),
+        browser_opener=opener,
+    )
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+    return window
+
+
+def test_web_button_opens_the_current_image_url(make_window: WindowFactory) -> None:
+    opened: list[str] = []
+    window = _window_with_opener(make_window, opened)
+    window.on_next()
+    _wait_until(window, lambda: window._image is not None and window.state.index == 1)
+    window.on_open_web()
+
+    assert opened == [URLS[1]]
+    assert "ブラウザで開きました" in window.status_var.get()
+
+
+def test_web_button_reports_a_failure(make_window: WindowFactory) -> None:
+    opened: list[str] = []
+    window = _window_with_opener(make_window, opened, result=False)
+    window.on_open_web()
+
+    assert opened == [URLS[0]]
+    assert "開けませんでした" in window.status_var.get()
+
+
+def test_web_button_without_images_does_nothing(make_window: WindowFactory) -> None:
+    opened: list[str] = []
+
+    def opener(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    window = make_window(collect=lambda url: [], browser_opener=opener)
+    window.on_open_web()
+
+    assert opened == []
+    assert "開く画像がありません" in window.status_var.get()
+
+
+def test_opening_the_browser_stops_playback(make_window: WindowFactory) -> None:
+    opened: list[str] = []
+    window = _window_with_opener(make_window, opened)
+    window.on_play_forward()
+    assert window.autoplay.playing
+    window.on_open_web()
+
+    assert not window.autoplay.playing
+    assert window._play_job is None
+
+
+def test_web_button_exists_next_to_the_image_url(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert str(window.web_button.cget("text")) == "Webで開く"

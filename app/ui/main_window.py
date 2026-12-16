@@ -14,6 +14,7 @@ from PIL import Image, ImageTk
 
 from app.services.autoplay import AutoPlay
 from app.services.background import BackgroundRunner
+from app.services.browser import open_url
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState
@@ -39,6 +40,7 @@ class MainWindow:
         collect: Callable[[str], list[str]] = SurDeep_imgthread,
         image_loader: Callable[[str, str | None], Image.Image] | None = None,
         autoplay: AutoPlay | None = None,
+        browser_opener: Callable[[str], bool] | None = None,
     ) -> None:
         self.root = root
         self.runner = runner or BackgroundRunner()
@@ -49,6 +51,7 @@ class MainWindow:
         self._source_url: str | None = None  # 収集元のページ URL。画像取得の Referer に使う
         self._direction = 1  # 直前の移動方向(1=次、-1=前)。読み込みに失敗したとき、この向きに自動で進む
         self.autoplay = autoplay or AutoPlay()
+        self._open_in_browser = browser_opener or partial(open_url, browser_path=settings.browser_path)
         self._play_job: str | None = None
         self._loading = False  # 画像の読み込み中。自動再生は、読み込み中は次へ進まない
 
@@ -88,6 +91,8 @@ class MainWindow:
         self.image_url_var = tk.StringVar()
         self.image_url_entry = ttk.Entry(urlbar, textvariable=self.image_url_var, state="readonly")
         self.image_url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        self.web_button = ttk.Button(urlbar, text="Webで開く", command=self.on_open_web)
+        self.web_button.pack(side=tk.LEFT)
         self._url_menu = EditMenu(self.url_entry, paste=True)
         self._image_url_menu = EditMenu(self.image_url_entry, paste=False, copy_all_when_no_selection=True)
 
@@ -205,6 +210,22 @@ class MainWindow:
         self._direction = -1
         self.state.prev()
         self._show_current()
+
+    # --- 外部ブラウザ ---
+
+    def on_open_web(self) -> None:
+        """表示中の画像のURLを、ブラウザで開く。旧版と同じく、再生は止める。"""
+        url = self.state.current_url
+        if url is None:
+            self.status_var.set("開く画像がありません")
+            return
+        self.on_stop()
+        if self._open_in_browser(url):
+            self.status_var.set(f"ブラウザで開きました: {url}")
+            logger.info("opened in browser: %s", safe_url(url))
+        else:
+            self.status_var.set(f"ブラウザで開けませんでした: {url}")
+            logger.warning("browser open failed: %s", safe_url(url))
 
     # --- 自動再生 ---
 
