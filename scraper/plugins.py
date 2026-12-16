@@ -2,6 +2,24 @@
 
 リポジトリ管理外の `data/plugins/*.py` に `collect(url, tree, *, include_svg=False)` を
 定義すると、通常の収集で十分に画像が得られないケースのフォールバックとして呼び出せる。
+
+注意:
+- `data/plugins/` のコードは、読み込み時にそのまま実行される。信頼できるコードだけを置くこと。
+- プラグインが `None` 以外を返すと、そのページでは通常の収集の結果を置き換える(`[]` を返すと結果は 0 件になる)。
+  対象外のページは `None` を返す。
+- プラグインが追加のページを取得するときは、`fetch_page(url)` を使う。robots.txt で許可されたページだけを、
+  同じホストへの取得間隔(設定の間隔と Crawl-delay の大きい方)を空けて取得する。許可されていなければ
+  `DisallowedByRobotsError` になる。`requests` などで直接取得すると、これらの確認は働かない。
+
+例(data/plugins/example.py)::
+
+    from scraper.plugins import fetch_page
+
+    def collect(url, tree, *, include_svg=False):
+        if "example.com" not in url:
+            return None  # 対象外
+        extra = fetch_page("https://example.com/gallery/page2")  # robots.txt と待機を守る
+        return [*tree.xpath("//img/@data-full"), *extra.xpath("//img/@data-full")]
 """
 
 from collections.abc import Callable
@@ -12,6 +30,8 @@ import threading
 from typing import Protocol
 
 from lxml import html
+
+from scraper.http_client import fetch_tree_politely
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +51,14 @@ class FallbackCollector(Protocol):
 _lock = threading.Lock()
 _collectors: list[FallbackCollector] = []
 _loaded_files: set[Path] = set()
+
+
+def fetch_page(url: str) -> html.HtmlElement:
+    """プラグイン用の、礼儀正しいページ取得。robots.txt で許可されたページだけを、取得間隔を空けて取得する。
+
+    許可されていなければ DisallowedByRobotsError を送出する(プラグインの実行は、警告ログを出して通常の収集に戻る)。
+    """
+    return fetch_tree_politely(url)
 
 
 def register_fallback_collector(collector: FallbackCollector) -> None:

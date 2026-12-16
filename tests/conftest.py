@@ -54,6 +54,7 @@ def _isolate_http(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[N
 
     monkeypatch.setattr(http_client, "_get", blocked)
     monkeypatch.setattr(http_client, "_robots_cache", {})
+    monkeypatch.setattr(http_client, "_host_next_allowed", {})
     monkeypatch.setattr(plugins, "DEFAULT_PLUGIN_DIR", tmp_path / "no_plugins")
     plugins.clear_fallback_collectors()
     http_client.configure(http_client.HttpConfig())
