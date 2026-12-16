@@ -14,6 +14,7 @@ from tkinter import messagebox
 from PIL import Image
 import pytest
 
+from app.services.autoplay import AutoPlay
 from app.storage.settings import Settings
 from app.ui.main_window import MainWindow
 
@@ -300,3 +301,128 @@ def test_on_close_stops_polling_and_destroys_root(make_window: WindowFactory, mo
 
     assert destroyed == [True]
     assert window._poll_job is None
+
+
+# --- 自動再生 ---
+
+
+def _playing_window(make_window: WindowFactory, urls: list[str], failing: set[str] | None = None) -> tuple[MainWindow, list[str]]:
+    loaded: list[str] = []
+
+    def loader(url: str, referer: str | None) -> Image.Image:
+        loaded.append(url)
+        if failing and url in failing:
+            raise OSError("decode failed")
+        return Image.new("RGB", (40, 30), "blue")
+
+    # 間隔を 20ms にして、テストを速くする(基準 0 + 1段階 20ms)
+    window = make_window(collect=lambda url: urls, image_loader=loader, autoplay=AutoPlay(base_ms=0, step_ms=20))
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+    return window, loaded
+
+
+def test_play_forward_advances_and_wraps(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    _wait_until(window, lambda: len(loaded) >= 5)
+
+    assert loaded[:5] == [URLS[0], URLS[1], URLS[2], URLS[0], URLS[1]]
+    assert "▶ 再生中" in window.position_var.get()
+
+
+def test_play_backward_goes_back_and_wraps(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS)
+    window.on_play_backward()
+    _wait_until(window, lambda: len(loaded) >= 4)
+
+    assert loaded[:4] == [URLS[0], URLS[2], URLS[1], URLS[0]]
+    assert "◀ 再生中" in window.position_var.get()
+
+
+def test_stop_halts_playback(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    _wait_until(window, lambda: len(loaded) >= 3)
+    window.on_stop()
+    count = len(loaded)
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        window.root.update()
+        time.sleep(0.01)
+
+    assert len(loaded) <= count + 1  # 停止の瞬間に読み込み中だった1枚だけは完了しうる
+    assert not window.autoplay.playing
+    assert "再生中" not in window.position_var.get()
+
+
+def test_manual_navigation_stops_playback(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    window.on_next()
+    assert not window.autoplay.playing
+
+    window.on_play_forward()
+    window.on_prev()
+    assert not window.autoplay.playing
+
+
+def test_pressing_play_again_slows_down(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    first = window.autoplay.interval_ms
+    window.on_play_forward()
+    assert (first, window.autoplay.interval_ms) == (20, 40)
+    window.on_play_backward()  # 逆方向は、基準から数え直す
+    assert (window.autoplay.interval_ms, window.autoplay.direction) == (20, -1)
+
+
+def test_play_needs_at_least_two_images(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS[:1])
+    window.on_play_forward()
+
+    assert not window.autoplay.playing
+    assert "2枚以上" in window.status_var.get()
+
+
+def test_playback_skips_failed_images_without_waiting(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS, failing={URLS[1]})
+    window.on_play_forward()
+    _wait_until(window, lambda: len(loaded) >= 5)
+
+    assert loaded[:5] == [URLS[0], URLS[1], URLS[2], URLS[0], URLS[2]]  # 2枚目は1回だけ試し、以降は飛ばす
+    assert window.autoplay.playing
+
+
+def test_playback_stops_when_every_image_fails(make_window: WindowFactory) -> None:
+    window, loaded = _playing_window(make_window, URLS[:2])
+    window.on_play_forward()
+    window.autoplay.stop()  # いったん止めて、全件失敗の状態を作る
+    window.state.mark_failed("x")
+    window.state.next()
+    window.state.mark_failed("y")
+    window.autoplay.start(1)
+    window._schedule_tick()
+    window._on_image_error(window._image_token, window.state.current_url or "", OSError("x"))
+
+    assert not window.autoplay.playing
+    assert window._play_job is None
+
+
+def test_new_search_stops_playback(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    window.on_search()
+    _wait_until(window, lambda: not window.autoplay.playing)
+
+    assert window._play_job is None
+
+
+def test_shutdown_cancels_the_scheduled_step(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    assert window._play_job is not None
+    window.shutdown()
+
+    assert window._play_job is None
