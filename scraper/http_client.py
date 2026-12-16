@@ -314,3 +314,44 @@ def crawl_delay_for(url: str) -> float | None:
         return float(delay)
     except (TypeError, ValueError):
         return None
+
+
+# --- 礼儀正しい取得(robots.txt の確認と、ホストごとの待機) --------------------------------------------------
+
+_HOST_THROTTLE_MAX_ENTRIES = 256
+_host_next_allowed: dict[str, float] = {}  # ホスト -> 次に取得してよい時刻(time.monotonic)
+_throttle_lock = threading.Lock()
+
+
+def _wait_for_host(url: str) -> float:
+    """同じホストへの連続した取得の間隔を、max(設定の間隔, Crawl-delay) だけ空ける。待った秒数を返す。
+
+    - 前回の取得からすでに十分な時間がたっていれば、待たない。別のホストは待たない。
+    - 複数のスレッドから呼ばれても、取得できる時刻を先に確保するため、同時に取得しない。
+    """
+    host = urlparse(url).netloc
+    interval = max(get_config().page_interval_sec, crawl_delay_for(url) or 0.0)
+    with _throttle_lock:
+        now = time.monotonic()
+        wait = max(0.0, _host_next_allowed.get(host, now) - now)
+        if len(_host_next_allowed) >= _HOST_THROTTLE_MAX_ENTRIES and host not in _host_next_allowed:
+            _host_next_allowed.pop(next(iter(_host_next_allowed)))  # 最も古く登録されたものを捨てる
+        _host_next_allowed[host] = now + wait + interval
+    if wait > 0:
+        logger.debug("waiting %.1fs before fetching from %s", wait, host)
+        time.sleep(wait)
+    return wait
+
+
+def fetch_tree_politely(url: str) -> html.HtmlElement:
+    """robots.txt で許可されたページだけを、同じホストへの取得間隔を守って取得する。
+
+    プラグインなど、利用者が追加のページを取得するときのための関数。
+    - robots.txt で許可されていなければ、取得せず DisallowedByRobotsError を送出する
+    - 同じホストへの連続した取得は、max(設定の間隔, Crawl-delay) だけ空ける
+    - 応答のサイズ上限や Content-Type の確認は、fetch_tree と同じ
+    """
+    if not is_allowed_by_robots(url):
+        raise DisallowedByRobotsError(f"robots.txt により取得が許可されていません: {safe_url(url)}")
+    _wait_for_host(url)
+    return fetch_tree(url)
