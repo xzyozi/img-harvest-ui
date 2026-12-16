@@ -80,6 +80,10 @@ class EditMenu:
         except tk.TclError:
             return False
 
+    def restyle(self, **options: str) -> None:
+        """メニューの色を変える(テーマの切り替え用)。"""
+        self.menu.configure(**options)
+
     def refresh(self) -> None:
         """メニューを開く直前に、項目の有効・無効を現在の状態に合わせる。"""
         can_copy = bool(self._selection()) or (self._copy_all and bool(str(self.widget.get())))

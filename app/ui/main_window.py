@@ -18,8 +18,9 @@ from app.services.browser import open_url
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState, parse_jump_number
-from app.storage.settings import Settings
+from app.storage.settings import DEFAULT_THEME, Settings
 from app.ui.context_menu import EditMenu
+from app.ui.theme import THEMES, apply_ttk_theme, menu_options
 from scraper import SurDeep_imgthread
 from scraper.http_client import safe_url
 
@@ -27,8 +28,6 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_MS = 50
 RESIZE_DEBOUNCE_MS = 50
-CANVAS_BG = "#202020"
-CANVAS_FG = "#d0d0d0"
 
 
 class MainWindow:
@@ -64,8 +63,10 @@ class MainWindow:
         root.title("img-harvest-ui")
         root.geometry(f"{settings.window_width}x{settings.window_height}")
         root.minsize(480, 320)
+        self.theme = THEMES.get(settings.theme, THEMES[DEFAULT_THEME])
         self._build_widgets()
         self._bind_events()
+        self.set_theme(self.theme.name)  # ttk のスタイルと、各部品の色を反映する
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._poll_job: str | None = root.after(POLL_INTERVAL_MS, self._poll)
 
@@ -128,8 +129,44 @@ class MainWindow:
         )
         self.interval_entry.pack(side=tk.LEFT)
 
-        self.canvas = tk.Canvas(self.root, background=CANVAS_BG, highlightthickness=0)
+        self.canvas = tk.Canvas(self.root, background=self.theme.canvas_bg, highlightthickness=0)
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self._build_menubar()
+
+    def _build_menubar(self) -> None:
+        """メニュー「設定 > テーマ」(旧版の「setting > style」に相当)。"""
+        menubar = tk.Menu(self.root, tearoff=False)
+        settings_menu = tk.Menu(menubar, tearoff=False)
+        theme_menu = tk.Menu(settings_menu, tearoff=False)
+        self.theme_var = tk.StringVar(value=self.theme.name)
+        for theme in THEMES.values():
+            theme_menu.add_radiobutton(
+                label=theme.label,
+                value=theme.name,
+                variable=self.theme_var,
+                command=partial(self.set_theme, theme.name),
+            )
+        settings_menu.add_cascade(label="テーマ", menu=theme_menu)
+        menubar.add_cascade(label="設定", menu=settings_menu)
+        self.root.configure(menu=menubar)
+        self.menubar = menubar
+
+    # --- テーマ ---
+
+    def set_theme(self, name: str) -> None:
+        """配色をダーク / ライトに切り替える。保存はしない(設定の INI は読み取り専用)。"""
+        theme = THEMES.get(name)
+        if theme is None:
+            return
+        self.theme = theme
+        self.theme_var.set(theme.name)
+        apply_ttk_theme(ttk.Style(self.root), theme)
+        self.root.configure(background=theme.bg)
+        self.canvas.configure(background=theme.canvas_bg)
+        self.canvas.itemconfigure("message", fill=theme.canvas_fg)  # 表示中のメッセージの色
+        for context_menu in (self._url_menu, self._image_url_menu):
+            context_menu.restyle(**menu_options(theme))
+        logger.info("theme: %s", theme.name)
 
     def _bind_events(self) -> None:
         self.url_entry.bind("<Return>", lambda _event: self.on_search())
@@ -435,7 +472,7 @@ class MainWindow:
             self.canvas.winfo_width() // 2,
             self.canvas.winfo_height() // 2,
             text=message,
-            fill=CANVAS_FG,
+            fill=self.theme.canvas_fg,
             tags="message",
         )
 
