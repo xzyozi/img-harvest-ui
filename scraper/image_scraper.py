@@ -351,21 +351,32 @@ def _fallback_linked_images(
     return collected
 
 
-def SurDeep_imgthread(url: str, *, include_svg: bool = False) -> list[str]:
+def SurDeep_imgthread(
+    url: str,
+    *,
+    include_svg: bool = False,
+    use_fallback: bool = True,
+    tree: html.HtmlElement | None = None,
+) -> list[str]:
     """1ページから各種抽出を並列実行し、重複を除いて統合する。ページ取得は1回だけ。
 
     - SVG は、Pillow で読めず、ロゴやアイコンが大半のため、既定では結果から除く(include_svg=True で含める)
-    - ローカルプラグインが登録されており結果を返した場合は、そのフォールバック結果を採用する
-    - ページ内に画像が見つからない場合は、robots.txt で許可されたリンク先(上限あり)をフォールバックで辿る
+    - use_fallback=True(既定)のとき:
+      - ローカルプラグインが登録されており結果を返した場合は、そのフォールバック結果を採用する
+      - ページ内に画像が見つからない場合は、robots.txt で許可されたリンク先(上限あり)をフォールバックで辿る
+    - use_fallback=False のときは、そのページ単体の抽出だけを行う(別ページの取得もプラグインの実行もしない)。
+      「そのページから何が取れるか」を調べるときに使う。
+    - tree を渡すと、ページの取得を省略する(取得済みのページを再利用して、同じページを2回取得しないため)
     """
     # ページの取得とパースは1回だけ行い、各スクレイピング関数へ共有する
     started = time.perf_counter()
-    tree = fetch_tree(url)
+    if tree is None:
+        tree = fetch_tree(url)
 
     combined, counts, superseded_count = _extract_from_tree(url, tree)
     merged, svg_excluded = _finalize(combined, include_svg)
 
-    plugin_urls = run_fallback_collectors(url, tree, include_svg=include_svg)
+    plugin_urls = run_fallback_collectors(url, tree, include_svg=include_svg) if use_fallback else None
     if plugin_urls is not None:
         resolved_plugin = _resolve_all(_base_of(url, tree), plugin_urls)
         merged, svg_excluded = _finalize(resolved_plugin, include_svg)
@@ -374,7 +385,7 @@ def SurDeep_imgthread(url: str, *, include_svg: bool = False) -> list[str]:
             logger.info("SurDeep_imgthread: excluded %d SVG images (set include_svg to keep them)", svg_excluded)
         return merged
 
-    if not merged:
+    if use_fallback and not merged:
         linked = _fallback_linked_images(url, tree)
         if linked:
             merged, svg_excluded = _finalize(linked, include_svg)

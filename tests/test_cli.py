@@ -172,7 +172,11 @@ def test_include_svg_can_be_turned_on_in_the_settings_file(monkeypatch: pytest.M
 def test_inspect_hides_svg_unless_requested(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     page = '<html><body><img src="a.jpg"><img src="logo.svg"></body></html>'
     monkeypatch.setattr(cli, "fetch_tree", lambda url: html.fromstring(page.encode(), base_url=url))
-    monkeypatch.setattr(cli, "SurDeep_imgthread", lambda url, *, include_svg=False: [f"{URL}a.jpg"])
+    monkeypatch.setattr(
+        cli,
+        "SurDeep_imgthread",
+        lambda url, *, include_svg=False, use_fallback=True, tree=None: [f"{URL}a.jpg"],
+    )
 
     _run("--json", "inspect", URL)
     rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["sources"]}
@@ -375,10 +379,64 @@ INSPECT_HTML = """
 """
 
 
-def _fake_inspect(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "fetch_tree", lambda url: html.fromstring(INSPECT_HTML.encode(), base_url=url))
-    # 収集できているのは、img[src] の2件だけ
-    monkeypatch.setattr(cli, "SurDeep_imgthread", lambda url, *, include_svg=False: [f"{URL}a.jpg", f"{URL}b.jpg"])
+def _fake_inspect(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """inspect の通信をフェイクにする。fetch_tree と SurDeep_imgthread の呼び出しを記録して返す。"""
+    calls: list[dict[str, object]] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        calls.append({"fetch": url})
+        return html.fromstring(INSPECT_HTML.encode(), base_url=url)
+
+    def fake_collect(
+        url: str, *, include_svg: bool = False, use_fallback: bool = True, tree: html.HtmlElement | None = None
+    ) -> list[str]:
+        calls.append({"collect": url, "use_fallback": use_fallback, "tree_given": tree is not None})
+        return [f"{URL}a.jpg", f"{URL}b.jpg"]  # 収集できているのは、img[src] の2件だけ
+
+    monkeypatch.setattr(cli, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(cli, "SurDeep_imgthread", fake_collect)
+    return calls
+
+
+def test_inspect_fetches_the_page_only_once_and_reuses_it_for_collection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同じページを2回取得しない(サイトへの負荷を減らす)。取得済みのツリーを、収集に渡す。"""
+    calls = _fake_inspect(monkeypatch)
+    assert _run("inspect", URL) == cli.EXIT_OK
+    assert [c for c in calls if "fetch" in c] == [{"fetch": URL}]
+    assert calls[-1]["tree_given"] is True
+
+
+def test_inspect_does_not_use_fallbacks_by_default(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """既定は、そのページ単体の調査。リンク先の取得もプラグインの実行もしない。"""
+    calls = _fake_inspect(monkeypatch)
+    _run("inspect", URL)
+    assert calls[-1]["use_fallback"] is False
+    assert "ページ単体のみ" in capsys.readouterr().out
+
+
+def test_inspect_with_fallback_enables_linked_pages_and_plugins(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _fake_inspect(monkeypatch)
+    _run("inspect", URL, "--with-fallback")
+    assert calls[-1]["use_fallback"] is True
+    assert "リンク先とプラグインを含む" in capsys.readouterr().out
+
+
+def test_inspect_json_tells_which_mode_was_used(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake_inspect(monkeypatch)
+    _run("--json", "inspect", URL)
+    assert json.loads(capsys.readouterr().out)["fallback"] is False
+    _run("--json", "inspect", URL, "--with-fallback")
+    assert json.loads(capsys.readouterr().out)["fallback"] is True
+
+
+def test_with_fallback_is_an_inspect_option_only() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        _run("collect", URL, "--with-fallback")
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 def test_inspect_shows_missed_images_per_way_of_writing(

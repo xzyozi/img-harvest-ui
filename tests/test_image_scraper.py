@@ -851,6 +851,87 @@ def test_sur_deep_imgthread_does_not_follow_plain_text_links_when_no_images_foun
     assert image_scraper.SurDeep_imgthread(PAGE_URL) == []
 
 
+# --- use_fallback=False と tree(inspect 用。#a) ---
+
+GALLERY_WITHOUT_IMAGES = """
+<html><body>
+  <a href="/allowed/1"><img src=""></a>
+  <a href="/allowed/2"><img src=""></a>
+</body></html>
+"""
+
+
+def test_use_fallback_false_does_not_follow_links_even_when_the_page_has_no_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ページ内に画像が0件でも、リンク先を取得しない(別ページの取得が発生しない)。"""
+    fetched: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        fetched.append(url)
+        return html.fromstring(GALLERY_WITHOUT_IMAGES)
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert image_scraper.SurDeep_imgthread(PAGE_URL, use_fallback=False) == []
+    assert fetched == [PAGE_URL]  # 元のページだけ。リンク先は取得しない
+
+
+def test_use_fallback_default_still_follows_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    """既定の挙動は変わらない(use_fallback=True)。"""
+    fetched: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        fetched.append(url)
+        if url == PAGE_URL:
+            return html.fromstring(GALLERY_WITHOUT_IMAGES)
+        return html.fromstring(f'<html><body><img src="{url}/x.jpg"></body></html>')
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    assert len(image_scraper.SurDeep_imgthread(PAGE_URL)) == 2
+    assert len(fetched) == 3  # 元のページ + リンク先 2 ページ
+
+
+def test_use_fallback_false_does_not_run_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    calls: list[str] = []
+
+    def plugin(url: str, tree: html.HtmlElement, *, include_svg: bool = False) -> list[str]:
+        calls.append(url)
+        return ["from-plugin.jpg"]
+
+    plugins.register_fallback_collector(plugin)
+    result = image_scraper.SurDeep_imgthread(PAGE_URL, use_fallback=False)
+    assert calls == []  # プラグインは実行されない
+    assert "https://example.com/dir/from-plugin.jpg" not in result
+    assert result  # ページ単体の抽出結果は得られる
+
+
+def test_use_fallback_true_runs_plugins_and_replaces_the_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """use_fallback=False との対比: 既定ではプラグインが実行され、通常の結果を置き換える。"""
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    plugins.register_fallback_collector(lambda url, tree, *, include_svg=False: ["only.jpg"])
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/only.jpg"]
+
+
+def test_a_given_tree_is_used_without_fetching_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """取得済みのツリーを渡すと、ページを取得しない(inspect が同じページを2回取得しないため)。"""
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: pytest.fail("ページを取得してはいけない"))
+    tree = html.fromstring(PAGE_HTML)
+    result = image_scraper.SurDeep_imgthread(PAGE_URL, tree=tree)
+    assert "https://example.com/dir/top.jpg" in result
+
+
+def test_a_given_tree_gives_the_same_result_as_fetching(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    fetched = image_scraper.SurDeep_imgthread(PAGE_URL)
+    given = image_scraper.SurDeep_imgthread(PAGE_URL, tree=html.fromstring(PAGE_HTML))
+    assert given == fetched
+
+
 def test_sur_deep_imgthread_uses_fallback_plugin_when_it_returns_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
     plugins.register_fallback_collector(

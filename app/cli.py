@@ -100,10 +100,19 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser(
         "inspect",
         help="ページ内の画像の書き方ごとに、収集の取りこぼしを調べる",
-        description="srcset や data-original など、収集していない書き方の画像を見つける(#21)。",
+        description=(
+            "srcset や data-original など、収集していない書き方の画像を見つける(#21)。"
+            "既定では、そのページ単体だけを調べる(リンク先の取得も、プラグインの実行もしない)。"
+        ),
         parents=[common],
     )
     inspect.add_argument("url", metavar="URL")
+    inspect.add_argument(
+        "--with-fallback",
+        action="store_true",
+        help="ページ内に画像がないときのリンク先の取得(robots.txt で許可されたもの。最大5ページ)と、"
+        "ローカルプラグインも含めて調べる。別ページの取得が発生する",
+    )
     return parser
 
 
@@ -214,8 +223,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     try:
+        # ページは1回だけ取得し、収集にも再利用する(同じページを2回取得しない)
         tree = fetch_tree(url)
-        collected = set(SurDeep_imgthread(url, include_svg=args.include_svg))
+        collected = set(
+            SurDeep_imgthread(url, include_svg=args.include_svg, use_fallback=args.with_fallback, tree=tree)
+        )
     except Exception as exc:
         log_failure("inspect", exc)
         print(f"error: {describe_error(exc)}", file=sys.stderr)
@@ -223,7 +235,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     reports = inspect_tree(url, tree, include_svg=args.include_svg)
     rows: list[dict[str, Any]] = []
-    lines = [f"調査: {safe_url(url)}  収集できた画像URL: {len(collected)} 件", ""]
+    mode = "リンク先とプラグインを含む" if args.with_fallback else "ページ単体のみ"
+    lines = [f"調査: {safe_url(url)}  収集できた画像URL: {len(collected)} 件  [{mode}]", ""]
     lines.append(f"{'書き方':<44} {'見つかった':>6} {'収集済み':>6} {'未収集':>6}")
     for report in reports:
         missed = report.missed(collected)
@@ -241,7 +254,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             lines.append("")
             lines.append(f"未収集の例 [{row['name']}]")
             lines += [f"  {safe_url(item)}" for item in row["missed"][:SAMPLE_MISSED]]
-    _emit(args, {"source": url, "collected": len(collected), "sources": rows}, lines)
+    _emit(
+        args,
+        {"source": url, "collected": len(collected), "fallback": args.with_fallback, "sources": rows},
+        lines,
+    )
     return EXIT_OK
 
 
