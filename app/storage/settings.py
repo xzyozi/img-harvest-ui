@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.image_loader import DEFAULT_ASPECT_HIGH, DEFAULT_ASPECT_LOW, DEFAULT_SMALL_WIDTH, ImageLimits
+from app.storage.history import DEFAULT_MAX_ENTRIES
 from scraper.http_client import HttpConfig
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "data" / "config.ini"
 DEFAULT_LOG_DIR = PROJECT_ROOT / "data" / "logs"
+DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "app.db"
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 THEME_NAMES = ("dark", "light")  # app.ui.theme.THEMES のキーと一致させる(テストで確認する)
@@ -50,12 +52,23 @@ class Settings:
     aspect_high: float = DEFAULT_ASPECT_HIGH  # 高さ/幅 がこの値以上は除外
     # [browser] 画像のURLを開くブラウザの実行ファイル。空なら既定のブラウザ
     browser_path: str = ""
+    # [storage] / [history]
+    db_path: str = ""  # SQLite のファイル。空なら data/app.db。相対パスは、プロジェクトのルートからの位置
+    history_enabled: bool = True
+    history_max_entries: int = DEFAULT_MAX_ENTRIES
     # [logging]
     log_level: str = "INFO"
     log_to_file: bool = True
 
     def image_limits(self) -> ImageLimits:
         return ImageLimits(self.small_width, self.aspect_low, self.aspect_high)
+
+    def database_path(self) -> Path:
+        """SQLite のファイルの場所。"""
+        if not self.db_path:
+            return DEFAULT_DB_PATH
+        path = Path(self.db_path).expanduser()
+        return path if path.is_absolute() else PROJECT_ROOT / path
 
     def http_config(self) -> HttpConfig:
         return HttpConfig(
@@ -86,6 +99,9 @@ _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "aspect_low": ("display", "aspect_low", "positive_float"),
     "aspect_high": ("display", "aspect_high", "positive_float"),
     "browser_path": ("browser", "path", "path_text"),
+    "db_path": ("storage", "db_path", "path_text"),
+    "history_enabled": ("history", "enabled", "bool"),
+    "history_max_entries": ("history", "max_entries", "positive_int"),
     "log_level": ("logging", "level", "log_level"),
     "log_to_file": ("logging", "to_file", "bool"),
 }

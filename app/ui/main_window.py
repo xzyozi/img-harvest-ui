@@ -7,6 +7,7 @@
 from collections.abc import Callable
 from functools import partial
 import logging
+import sqlite3
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
@@ -18,8 +19,10 @@ from app.services.browser import open_url
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState, parse_jump_number
+from app.storage.history import HistoryStore
 from app.storage.settings import DEFAULT_THEME, Settings
 from app.ui.context_menu import EditMenu
+from app.ui.history_dialog import HistoryDialog
 from app.ui.theme import THEMES, apply_ttk_theme, menu_options
 from scraper import SurDeep_imgthread
 from scraper.http_client import safe_url
@@ -40,6 +43,7 @@ class MainWindow:
         image_loader: Callable[[str, str | None], Image.Image] | None = None,
         autoplay: AutoPlay | None = None,
         browser_opener: Callable[[str], bool] | None = None,
+        history: HistoryStore | None = None,
     ) -> None:
         self.root = root
         self.runner = runner or BackgroundRunner()
@@ -51,6 +55,8 @@ class MainWindow:
         self._direction = 1  # 直前の移動方向(1=次、-1=前)。読み込みに失敗したとき、この向きに自動で進む
         self.autoplay = autoplay or AutoPlay()
         self._open_in_browser = browser_opener or partial(open_url, browser_path=settings.browser_path)
+        self._history = history  # None なら、履歴は使わない(設定で無効、または DB を開けない)
+        self._history_dialog: HistoryDialog | None = None
         self._play_job: str | None = None
         self._loading = False  # 画像の読み込み中。自動再生は、読み込み中は次へ進まない
 
@@ -81,6 +87,8 @@ class MainWindow:
         self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
         self.search_button = ttk.Button(top, text="検索", command=self.on_search)
         self.search_button.pack(side=tk.LEFT)
+        self.history_button = ttk.Button(top, text="履歴", command=self.on_history)
+        self.history_button.pack(side=tk.LEFT, padx=(4, 0))
 
         self.status_var = tk.StringVar(value="URLを入力して検索してください")
         ttk.Label(self.root, textvariable=self.status_var, anchor=tk.W, padding=(8, 4)).pack(side=tk.BOTTOM, fill=tk.X)
@@ -166,6 +174,8 @@ class MainWindow:
         self.canvas.itemconfigure("message", fill=theme.canvas_fg)  # 表示中のメッセージの色
         for context_menu in (self._url_menu, self._image_url_menu):
             context_menu.restyle(**menu_options(theme))
+        if self._history_dialog is not None and self._history_dialog.exists():
+            self._history_dialog.restyle(theme)
         logger.info("theme: %s", theme.name)
 
     def _bind_events(self) -> None:
@@ -181,6 +191,7 @@ class MainWindow:
         # Space(再生/停止)と二重に反応してしまう。ボタンはマウスで操作し、キーは上のショートカットを使う
         for button in (
             self.search_button,
+            self.history_button,
             self.web_button,
             self.back_button,
             self.position_button,
@@ -207,6 +218,9 @@ class MainWindow:
 
     def shutdown(self) -> None:
         """定期 poll とワーカーを止める。ウィンドウは閉じない。"""
+        if self._history_dialog is not None:
+            self._history_dialog.close()
+            self._history_dialog = None
         if self._poll_job is not None:
             self.root.after_cancel(self._poll_job)
             self._poll_job = None
@@ -219,6 +233,33 @@ class MainWindow:
     def on_close(self) -> None:
         self.shutdown()
         self.root.destroy()
+
+    # --- 検索履歴 ---
+
+    def _record_history(self, result_count: int) -> None:
+        """成功した検索を履歴に残す。履歴の失敗で、検索や表示を止めない。"""
+        if self._history is None or self._source_url is None:
+            return
+        try:
+            self._history.record(self._source_url, result_count)
+        except sqlite3.Error as exc:
+            logger.warning("履歴を記録できない: %s", type(exc).__name__)
+
+    def on_history(self) -> None:
+        """検索履歴の一覧を開く(開いていれば、最新の内容にして前面へ出す)。"""
+        if self._history is None:
+            self.status_var.set("検索履歴は無効です(設定の [history] enabled、またはデータベースを確認してください)")
+            return
+        if self._history_dialog is not None and self._history_dialog.exists():
+            self._history_dialog.refresh()
+            self._history_dialog.window.lift()
+            return
+        self._history_dialog = HistoryDialog(self.root, self._history, self._search_again, self.theme)
+
+    def _search_again(self, url: str) -> None:
+        """履歴の URL を入力欄へ入れて、検索する。"""
+        self.url_var.set(url)
+        self.on_search()
 
     # --- 検索 ---
 
@@ -252,9 +293,11 @@ class MainWindow:
             self._clear_image("画像が見つかりませんでした(0件)")
             self.image_url_var.set("")
             self.status_var.set("画像が見つかりませんでした(0件)")
+            self._record_history(0)
             self._update_position()
             return
         self.status_var.set(f"{len(urls)}件の画像URLを収集しました")
+        self._record_history(len(urls))
         self._show_current()
 
     def _on_collect_error(self, token: int, exc: Exception) -> None:

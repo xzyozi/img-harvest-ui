@@ -45,3 +45,9 @@ tmp_script/*
 
 # 実行時データ(設定・ブックマーク・履歴)
 data/
+# SQLite のデータベース(data/ の外に置いた場合に、誤ってコミットしない)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite3

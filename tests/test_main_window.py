@@ -7,6 +7,7 @@ Tk() の生成と破棄を同じプロセスで繰り返すと、Windows で
 
 from collections.abc import Callable, Iterator
 import os
+import sqlite3
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -15,6 +16,8 @@ from PIL import Image
 import pytest
 
 from app.services.autoplay import AutoPlay
+from app.storage.database import connect
+from app.storage.history import HistoryStore
 from app.storage.settings import Settings
 from app.ui.main_window import MainWindow
 from app.ui.theme import DARK, LIGHT
@@ -1079,3 +1082,326 @@ def test_theme_switch_keeps_the_displayed_image_and_playback(make_window: Window
 
     assert window._image is image
     assert window.autoplay.playing
+
+
+# --- 検索履歴 ---
+
+
+@pytest.fixture
+def history_store() -> Iterator[HistoryStore]:
+    connection = connect(":memory:")
+    yield HistoryStore(connection, max_entries=50)
+    connection.close()
+
+
+def _search(window: MainWindow, url: str = "https://example.com/gallery") -> None:
+    window.url_var.set(url)
+    window.on_search()
+
+
+def test_successful_search_is_recorded_with_the_result_count(
+    make_window: WindowFactory, history_store: HistoryStore
+) -> None:
+    window = make_window(
+        collect=lambda url: URLS,
+        image_loader=lambda url, referer: Image.new("RGB", (40, 30), "blue"),
+        history=history_store,
+    )
+    _search(window, "  https://example.com/gallery  ")
+    _wait_until(window, lambda: history_store.count() == 1)
+
+    (entry,) = history_store.entries()
+    assert entry.url == "https://example.com/gallery"  # 前後の空白は除かれる
+    assert entry.last_result_count == 3
+    assert entry.search_count == 1
+
+
+def test_zero_results_are_recorded_too(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = make_window(collect=lambda url: [], history=history_store)
+    _search(window)
+    _wait_until(window, lambda: history_store.count() == 1)
+
+    assert history_store.entries()[0].last_result_count == 0
+
+
+def test_searching_the_same_url_again_updates_one_entry(
+    make_window: WindowFactory, history_store: HistoryStore
+) -> None:
+    window = make_window(collect=lambda url: URLS[:2], history=history_store)
+    _search(window)
+    _wait_until(window, lambda: history_store.count() == 1)
+    _search(window)
+    _wait_until(window, lambda: history_store.entries()[0].search_count == 2)
+
+    assert history_store.count() == 1
+
+
+def test_failed_search_is_not_recorded(
+    make_window: WindowFactory, history_store: HistoryStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    errors: list[str] = []
+    monkeypatch.setattr(messagebox, "showerror", lambda title, message: errors.append(message))
+
+    def failing(url: str) -> list[str]:
+        raise ValueError("boom")
+
+    window = make_window(collect=failing, history=history_store)
+    _search(window)
+    _wait_until(window, lambda: len(errors) == 1)
+
+    assert history_store.count() == 0
+
+
+def test_stale_search_result_is_not_recorded(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = make_window(collect=lambda url: URLS, history=history_store)
+    window._search_token = 5
+    window._source_url = "https://example.com/new"
+    window._on_collected(4, ["https://example.com/old.png"])  # 古い検索の結果
+
+    assert history_store.count() == 0
+
+
+def test_history_failure_does_not_stop_the_search(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    def broken(url: str, count: int) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch_target = history_store
+    monkeypatch_target.record = broken  # type: ignore[method-assign, assignment]
+    window = make_window(
+        collect=lambda url: URLS,
+        image_loader=lambda url, referer: Image.new("RGB", (40, 30), "blue"),
+        history=history_store,
+    )
+    _search(window)
+    _wait_until(window, lambda: window._image is not None)
+
+    assert window.state.count == 3  # 履歴を残せなくても、検索結果は表示される
+
+
+def test_history_button_without_a_store_explains_why(make_window: WindowFactory) -> None:
+    window = make_window(collect=lambda url: [])
+    window.on_history()
+
+    assert window._history_dialog is None
+    assert "無効" in window.status_var.get()
+    assert str(window.history_button.cget("takefocus")) in ("0", "False", "false")
+
+
+def _window_with_history(make_window: WindowFactory, store: HistoryStore, searched: list[str]) -> MainWindow:
+    def collect(url: str) -> list[str]:
+        searched.append(url)
+        return URLS
+
+    return make_window(
+        collect=collect,
+        image_loader=lambda url, referer: Image.new("RGB", (40, 30), "blue"),
+        history=store,
+    )
+
+
+def test_history_dialog_lists_entries_newest_first(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    for name in ("a", "b", "c"):
+        history_store.record(f"https://example.com/{name}", 4)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+
+    urls = [dialog.tree.set(iid, "url") for iid in dialog.tree.get_children()]
+    assert urls == ["https://example.com/c", "https://example.com/b", "https://example.com/a"]
+    assert dialog.status_var.get() == "全3件"
+    assert dialog.tree.set(dialog.tree.get_children()[0], "results") == "4"
+
+
+def test_history_dialog_is_reused_and_refreshed(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    first = window._history_dialog
+    history_store.record("https://example.com/new", 1)
+    window.on_history()
+
+    assert window._history_dialog is first  # 2つ目は開かない
+    assert first is not None
+    assert len(first.tree.get_children()) == 1  # 開いたまま、最新の内容になる
+
+
+def test_history_dialog_reopens_after_closing(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    first = window._history_dialog
+    assert first is not None
+    first.close()
+    window.on_history()
+
+    assert window._history_dialog is not first
+    assert window._history_dialog is not None and window._history_dialog.exists()
+
+
+def test_history_dialog_filters_by_text(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/cats", 1)
+    history_store.record("https://example.com/dogs", 1)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog.filter_var.set("cats")
+
+    assert [dialog.tree.set(i, "url") for i in dialog.tree.get_children()] == ["https://example.com/cats"]
+    assert dialog.status_var.get() == "1件が一致(全2件)"
+
+
+def test_choosing_a_history_entry_searches_it_again(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/old", 9)
+    searched: list[str] = []
+    window = _window_with_history(make_window, history_store, searched)
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog.tree.selection_set(dialog.tree.get_children()[0])
+    dialog.open_selected()
+    _wait_until(window, lambda: searched == ["https://example.com/old"])
+
+    assert window.url_var.get() == "https://example.com/old"  # 入力欄にも入る
+    assert not dialog.exists()  # 一覧は閉じる
+    _wait_until(window, lambda: history_store.entries()[0].search_count == 2)
+
+
+def test_a_single_filtered_result_can_be_opened_without_selecting(
+    make_window: WindowFactory, history_store: HistoryStore
+) -> None:
+    history_store.record("https://example.com/cats", 1)
+    history_store.record("https://example.com/dogs", 1)
+    searched: list[str] = []
+    window = _window_with_history(make_window, history_store, searched)
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog.filter_var.set("dogs")
+    dialog.open_selected()
+    _wait_until(window, lambda: searched == ["https://example.com/dogs"])
+
+
+def test_opening_without_a_selection_asks_to_choose(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/a", 1)
+    history_store.record("https://example.com/b", 1)
+    searched: list[str] = []
+    window = _window_with_history(make_window, history_store, searched)
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog.open_selected()
+
+    assert "選んでください" in dialog.status_var.get()
+    assert dialog.exists()
+    assert searched == []
+
+
+def test_deleting_a_history_entry(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    for name in ("a", "b", "c"):
+        history_store.record(f"https://example.com/{name}", 1)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    middle = dialog.tree.get_children()[1]  # b
+    dialog.tree.selection_set(middle)
+    dialog.delete_selected()
+
+    assert [e.url[-1] for e in history_store.entries()] == ["c", "a"]
+    assert dialog.tree.selection() != ()  # 続けて削除できるよう、近くの項目が選ばれる
+    assert dialog.status_var.get() == "全2件"
+
+
+def test_deleting_without_a_selection_does_nothing(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/a", 1)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog.delete_selected()
+
+    assert history_store.count() == 1
+    assert "選んでください" in dialog.status_var.get()
+
+
+def test_clear_all_asks_for_confirmation(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/a", 1)
+    history_store.record("https://example.com/b", 1)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    asked: list[str] = []
+
+    def decline(title: str, message: str) -> bool:
+        asked.append(message)
+        return False
+
+    dialog._confirm = decline
+    dialog.clear_all()
+    assert history_store.count() == 2  # 取り消すと、削除しない
+    assert len(asked) == 1
+
+    dialog._confirm = lambda title, message: True
+    dialog.clear_all()
+    assert history_store.count() == 0
+    assert dialog.tree.get_children() == ()
+    assert "2件を削除しました" in dialog.status_var.get()
+
+
+def test_clear_all_on_empty_history_does_not_ask(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    dialog._confirm = lambda title, message: pytest.fail("確認は出さない")
+    dialog.clear_all()
+
+    assert dialog.status_var.get() == "履歴はありません"
+
+
+def test_history_dialog_survives_a_database_error(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    history_store.record("https://example.com/a", 1)
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+
+    def broken(*args: object, **kwargs: object) -> list[object]:
+        raise sqlite3.OperationalError("locked")
+
+    history_store.entries = broken  # type: ignore[method-assign, assignment]
+    dialog.refresh()
+
+    assert "読み込めませんでした" in dialog.status_var.get()
+    assert dialog.exists()
+
+
+def test_shutdown_closes_the_history_dialog(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    window.shutdown()
+
+    assert not dialog.exists()
+
+
+def test_escape_closes_the_history_dialog(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+
+    assert dialog.window.bind("<Escape>")
+    assert dialog.tree.bind("<Double-1>") and dialog.tree.bind("<Return>") and dialog.tree.bind("<Delete>")
+
+
+def test_theme_change_restyles_the_open_history_dialog(make_window: WindowFactory, history_store: HistoryStore) -> None:
+    window = _window_with_history(make_window, history_store, [])
+    window.on_history()
+    dialog = window._history_dialog
+    assert dialog is not None
+    window.set_theme("light")
+
+    assert str(dialog.window.cget("background")) == LIGHT.bg
