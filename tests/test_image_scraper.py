@@ -6,7 +6,7 @@ import pytest
 import requests
 
 from conftest import FakeResponse
-from scraper import http_client, image_scraper
+from scraper import http_client, image_scraper, plugins
 from scraper.http_client import DisallowedByRobotsError, EmptyResponseError
 
 PAGE_URL = "https://example.com/dir/page.html"
@@ -745,3 +745,119 @@ def test_no_svg_log_when_nothing_is_excluded(monkeypatch: pytest.MonkeyPatch, ca
     with caplog.at_level(logging.INFO, logger="scraper.image_scraper"):
         image_scraper.SurDeep_imgthread(PAGE_URL)
     assert not any("SVG" in r.getMessage() for r in caplog.records)
+
+
+# --- style 属性の url(...) とフォールバック抽出 ---
+
+
+STYLE_HTML = """
+<html><body>
+  <img src="icon.png">
+  <div style="background-image: url('bg1.jpg')"></div>
+  <div style='background: transparent url("/assets/bg2.webp") 0 0 no-repeat, url("bg1.jpg")'></div>
+  <div style="background-image: url(data:image/gif;base64,AAAA)"></div>
+</body></html>
+"""
+
+
+def test_img_style_url_extracts_and_resolves_css_urls() -> None:
+    assert image_scraper.img_style_url(PAGE_URL, html.fromstring(STYLE_HTML)) == [
+        "https://example.com/dir/bg1.jpg",
+        "https://example.com/assets/bg2.webp",
+    ]
+
+
+def test_sur_deep_imgthread_includes_style_urls_after_standard_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(STYLE_HTML))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == [
+        "https://example.com/dir/icon.png",
+        "https://example.com/dir/bg1.jpg",
+        "https://example.com/assets/bg2.webp",
+    ]
+
+
+def test_sur_deep_imgthread_extracts_style_only_page_without_checking_robots(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = '<html><body><div style="background: url(only.webp) no-repeat"></div></body></html>'
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: pytest.fail("robots を確認してはいけない"))
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/only.webp"]
+
+
+def test_sur_deep_imgthread_linked_fallback_respects_robots_and_collects_allowed_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gallery = """
+    <html><body>
+      <a href="/nav">Menu</a>
+      <a href="/denied/1"><img src="data:image/gif;base64,AAAA"></a>
+      <a href="/allowed/1"><img src=""></a>
+      <a href="/allowed/2"><span style="background: none"></span></a>
+    </body></html>
+    """
+    sub_pages = {
+        "https://example.com/allowed/1": '<html><body><img src="/full/1.jpg"></body></html>',
+        "https://example.com/allowed/2": '<html><body><img src="/full/2.webp"></body></html>',
+    }
+    fetched: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        fetched.append(url)
+        if url == PAGE_URL:
+            return html.fromstring(gallery)
+        return html.fromstring(sub_pages[url])
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: "/denied/" not in url)
+    monkeypatch.setattr(image_scraper.time, "sleep", sleeps.append)
+
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == [
+        "https://example.com/full/1.jpg",
+        "https://example.com/full/2.webp",
+    ]
+    assert fetched == [
+        PAGE_URL,
+        "https://example.com/allowed/1",
+        "https://example.com/allowed/2",
+    ]
+    assert sleeps == [_interval()]
+
+
+def test_sur_deep_imgthread_linked_fallback_limits_number_of_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    links = "".join(f'<a href="/p/{i}"><img src=""></a>' for i in range(10))
+    gallery = f"<html><body>{links}</body></html>"
+    fetched: list[str] = []
+
+    def fake_fetch(url: str) -> html.HtmlElement:
+        fetched.append(url)
+        if url == PAGE_URL:
+            return html.fromstring(gallery)
+        return html.fromstring(f'<html><body><img src="{url}/img.jpg"></body></html>')
+
+    monkeypatch.setattr(image_scraper, "fetch_tree", fake_fetch)
+    monkeypatch.setattr(image_scraper.time, "sleep", lambda sec: None)
+
+    result = image_scraper.SurDeep_imgthread(PAGE_URL)
+    assert len(result) == image_scraper._MAX_FALLBACK_LINK_PAGES
+    assert len(fetched) == 1 + image_scraper._MAX_FALLBACK_LINK_PAGES
+
+
+def test_sur_deep_imgthread_does_not_follow_plain_text_links_when_no_images_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = '<html><body><a href="/other">plain text link</a></body></html>'
+    monkeypatch.setattr(image_scraper, "is_allowed_by_robots", lambda url: pytest.fail("robots を確認してはいけない"))
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(page))
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == []
+
+
+def test_sur_deep_imgthread_uses_fallback_plugin_when_it_returns_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_scraper, "fetch_tree", lambda url: html.fromstring(PAGE_HTML))
+    plugins.register_fallback_collector(
+        lambda url, tree, *, include_svg=False: ["custom/1.jpg", "custom/icon.svg", "custom/1.jpg"]
+    )
+    assert image_scraper.SurDeep_imgthread(PAGE_URL) == ["https://example.com/dir/custom/1.jpg"]
+    assert image_scraper.SurDeep_imgthread(PAGE_URL, include_svg=True) == [
+        "https://example.com/dir/custom/1.jpg",
+        "https://example.com/dir/custom/icon.svg",
+    ]

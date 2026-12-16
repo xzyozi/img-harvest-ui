@@ -4,13 +4,12 @@
 """
 
 from dataclasses import dataclass, field
-import re
 
 from lxml import html
 
 from scraper.image_scraper import _base_of, _resolve_all, _srcset_values
 from scraper.srcset import best_candidate
-from scraper.url_resolve import is_image_url, is_svg_url
+from scraper.url_resolve import extract_css_urls, is_image_url, is_svg_url
 
 # 画像の書き方ごとの XPath。(名前, XPath, 値の取り出し方)
 #   "value": 属性値そのものが URL
@@ -30,8 +29,6 @@ _SOURCES: list[tuple[str, str, str]] = [
     ("meta og:image", '//meta[@property="og:image"]/@content', "value"),
 ]
 
-_CSS_URL = re.compile(r"url\(\s*(['\"]?)(.+?)\1\s*\)", re.IGNORECASE)
-
 
 @dataclass(frozen=True)
 class SourceReport:
@@ -47,7 +44,7 @@ class SourceReport:
 
 def _values(raw: list[str], kind: str) -> list[str]:
     if kind == "css_url":
-        return [match.group(2) for value in raw for match in _CSS_URL.finditer(value)]
+        return [item for value in raw for item in extract_css_urls(value)]
     return list(raw)
 
 

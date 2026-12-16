@@ -9,6 +9,7 @@ from app.storage.settings import DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, load_sett
 from app.ui.main_window import MainWindow
 from scraper import SurDeep_imgthread
 from scraper.http_client import configure as configure_http
+from scraper.plugins import load_plugins
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,7 @@ def main() -> None:
     settings = load_settings()
     log_path = configure_logging(settings.log_level, DEFAULT_LOG_DIR if settings.log_to_file else None)
     configure_http(settings.http_config())
+    load_plugins()
     logger.info(
         "started. config=%s log=%s level=%s", DEFAULT_CONFIG_PATH.name, log_path and log_path.name, settings.log_level
     )
