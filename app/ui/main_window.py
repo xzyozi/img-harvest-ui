@@ -12,7 +12,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 
-from app.services.autoplay import AutoPlay
+from app.services.autoplay import MAX_INTERVAL_MS, MIN_INTERVAL_MS, AutoPlay, parse_interval_seconds
 from app.services.background import BackgroundRunner
 from app.services.browser import open_url
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
@@ -109,12 +109,24 @@ class MainWindow:
 
         play = ttk.Frame(self.root, padding=(8, 0))
         play.pack(side=tk.BOTTOM, fill=tk.X)
-        self.play_button = ttk.Button(play, text="▶ 再生(押すたびに遅く)", command=self.on_play_forward)
+        self.play_button = ttk.Button(play, text="▶ 再生", command=self.on_play_forward)
         self.play_button.pack(side=tk.LEFT)
-        self.play_back_button = ttk.Button(play, text="◀ 逆再生(押すたびに遅く)", command=self.on_play_backward)
+        self.play_back_button = ttk.Button(play, text="◀ 逆再生", command=self.on_play_backward)
         self.play_back_button.pack(side=tk.LEFT, padx=4)
         self.stop_button = ttk.Button(play, text="■ STOP", command=self.on_stop)
         self.stop_button.pack(side=tk.LEFT)
+        ttk.Label(play, text="間隔(秒・空=既定)").pack(side=tk.LEFT, padx=(16, 4))
+        self.interval_var = tk.StringVar()
+        self.interval_entry = ttk.Spinbox(
+            play,
+            from_=MIN_INTERVAL_MS / 1000,
+            to=MAX_INTERVAL_MS / 1000,
+            increment=0.1,
+            width=6,
+            textvariable=self.interval_var,
+            command=self.apply_interval,
+        )
+        self.interval_entry.pack(side=tk.LEFT)
 
         self.canvas = tk.Canvas(self.root, background=CANVAS_BG, highlightthickness=0)
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -126,6 +138,8 @@ class MainWindow:
         self.root.bind("<Right>", lambda _event: self._on_key(self.on_next))
         self.root.bind("<space>", lambda _event: self._on_key(self.on_toggle_play))
         self.root.bind("<Escape>", lambda _event: self.on_escape())
+        self.interval_entry.bind("<Return>", lambda _event: self.apply_interval())
+        self.interval_entry.bind("<FocusOut>", lambda _event: self.apply_interval())
         # ボタンにキーボードのフォーカスを渡さない。フォーカス中のボタンは Space で押されるため、
         # Space(再生/停止)と二重に反応してしまう。ボタンはマウスで操作し、キーは上のショートカットを使う
         for button in (
@@ -141,8 +155,8 @@ class MainWindow:
             button.configure(takefocus=False)
 
     def _on_key(self, action: Callable[[], None]) -> None:
-        # URL入力中・画像URLの選択中のカーソル移動(左右キー)を前後移動として扱わない
-        if self.root.focus_get() in (self.url_entry, self.image_url_entry):
+        # URL入力中・画像URLの選択中・間隔の入力中のカーソル移動(左右キー)と Space を、ショートカットとして扱わない
+        if self.root.focus_get() in (self.url_entry, self.image_url_entry, self.interval_entry):
             return
         action()
 
@@ -296,6 +310,30 @@ class MainWindow:
         self.on_stop()
         self.url_entry.focus_set()
         self.url_entry.selection_range(0, tk.END)
+
+    def apply_interval(self) -> None:
+        """間隔の入力欄の値を、再生の間隔として使う。空なら指定を解除し、不正な値は理由を警告して元に戻す。"""
+        try:
+            milliseconds = parse_interval_seconds(self.interval_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("再生間隔を確認してください", str(exc))
+            fixed = self.autoplay.fixed_interval_ms
+            self.interval_var.set("" if fixed is None else f"{fixed / 1000:g}")
+            return
+        if milliseconds is None:
+            if self.autoplay.fixed_interval_ms is not None:
+                self.autoplay.clear_interval()
+                self.status_var.set("再生間隔の指定を解除しました(再生は 1.0 秒から、押すたびに遅くなります)")
+            return
+        if milliseconds == self.autoplay.fixed_interval_ms:
+            return  # 変わっていない(FocusOut の繰り返しで、再生の待ち時間を数え直さない)
+        self.autoplay.set_interval_ms(milliseconds)
+        self.interval_var.set(f"{milliseconds / 1000:g}")
+        if self.autoplay.playing:
+            self._schedule_tick()
+            self._update_position()
+        self.status_var.set(f"再生間隔を {milliseconds / 1000:g} 秒にしました")
+        logger.info("autoplay interval set: %d ms", milliseconds)
 
     def _start_play(self, direction: int) -> None:
         if self.state.count - self.state.failed_count < 2:

@@ -872,3 +872,100 @@ def test_buttons_do_not_take_keyboard_focus(make_window: WindowFactory) -> None:
     )
 
     assert all(str(button.cget("takefocus")) in ("0", "False", "false") for button in buttons)
+
+
+# --- 再生間隔の直接指定 ---
+
+
+def test_entering_an_interval_sets_it_for_the_next_playback(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.interval_var.set("2")
+    window.apply_interval()
+    window.on_play_forward()
+
+    assert window.autoplay.fixed_interval_ms == 2000
+    assert window.autoplay.interval_ms == 2000
+    assert "再生間隔を 2 秒にしました" in window.status_var.get()
+
+
+def test_entering_an_interval_while_playing_applies_it_and_reschedules(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    old_job = window._play_job
+    window.interval_var.set("0.5")
+    window.apply_interval()
+
+    assert window.autoplay.interval_ms == 500
+    assert window._play_job is not None
+    assert window._play_job != old_job  # 待ち時間を数え直す
+    assert "0.5秒" in window.position_var.get()
+
+
+def test_applying_the_same_interval_again_does_not_reset_the_wait(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.interval_var.set("1")
+    window.apply_interval()
+    window.on_play_forward()
+    job = window._play_job
+    window.apply_interval()  # FocusOut などで繰り返し呼ばれても、再生の待ち時間を数え直さない
+
+    assert window._play_job == job
+
+
+@pytest.mark.parametrize("text", ["abc", "0", "0.05", "61", "nan"])
+def test_invalid_interval_warns_and_restores_the_field(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda title, message: warnings.append((title, message)))
+    window, _ = _playing_window(make_window, URLS)
+    window.interval_var.set("1.5")
+    window.apply_interval()
+    window.interval_var.set(text)
+    window.apply_interval()
+
+    assert len(warnings) == 1
+    assert window.autoplay.fixed_interval_ms == 1500  # 前の指定のまま
+    assert window.interval_var.get() == "1.5"  # 入力欄も元に戻る
+
+
+def test_empty_interval_clears_the_specification(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.interval_var.set("3")
+    window.apply_interval()
+    window.interval_var.set("")
+    window.apply_interval()
+    window.on_play_forward()
+
+    assert window.autoplay.fixed_interval_ms is None
+    assert window.autoplay.interval_ms == 20  # テストの既定(基準 0 + 1段階 20ms)に戻る
+    assert "解除しました" in window.status_var.get()
+
+
+def test_empty_interval_without_a_specification_does_nothing(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a: pytest.fail("警告は出さない"))
+    window, _ = _playing_window(make_window, URLS)
+    before = window.status_var.get()
+    window.interval_var.set("")
+    window.apply_interval()
+
+    assert window.status_var.get() == before
+
+
+def test_interval_field_is_applied_on_return_and_focus_out(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert window.interval_entry.bind("<Return>")
+    assert window.interval_entry.bind("<FocusOut>")
+
+
+def test_keys_are_ignored_while_typing_in_the_interval_field(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    monkeypatch.setattr(window.root, "focus_get", lambda: window.interval_entry)
+    window._on_key(window.on_toggle_play)
+
+    assert not window.autoplay.playing
