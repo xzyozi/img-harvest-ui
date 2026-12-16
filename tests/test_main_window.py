@@ -30,11 +30,8 @@ WindowFactory = Callable[..., MainWindow]
 
 
 @pytest.fixture(scope="module")
-def shared_root() -> Iterator[tk.Tk]:
-    tk_root = _create_root()
-    tk_root.withdraw()
-    yield tk_root
-    tk_root.destroy()
+def shared_root(session_tk_root: tk.Tk) -> Iterator[tk.Tk]:
+    yield session_tk_root  # セッション全体で共有するルート(conftest.py)。ここでは破棄しない
 
 
 def _create_root() -> tk.Tk:

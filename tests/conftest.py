@@ -5,7 +5,9 @@
 """
 
 from collections.abc import Iterable, Iterator
+import os
 from pathlib import Path
+import tkinter as tk
 from typing import Any, cast
 
 import pytest
@@ -45,6 +47,25 @@ class FakeResponse:
 
     def close(self) -> None:
         self.closed = True
+
+
+@pytest.fixture(scope="session")
+def session_tk_root() -> Iterator["tk.Tk"]:
+    """画面テストが共有する Tk のルート(非表示)。
+
+    Tk() の生成と破棄を同じプロセスで繰り返すと、Windows で間欠的に失敗する(tk.tcl が見つからない)。
+    そのため、テストセッション全体で1つだけ作る。初期化できない環境では、環境変数 REQUIRE_UI_TESTS=1 なら
+    失敗、それ以外はスキップする。
+    """
+    try:
+        tk_root = tk.Tk()
+    except tk.TclError as exc:
+        if os.environ.get("REQUIRE_UI_TESTS") == "1":
+            pytest.fail(f"画面テストが必須の環境で tkinter を初期化できない: {exc}")
+        pytest.skip(f"tkinter を初期化できない: {exc}")
+    tk_root.withdraw()
+    yield tk_root
+    tk_root.destroy()
 
 
 @pytest.fixture(autouse=True)
