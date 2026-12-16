@@ -18,6 +18,7 @@ from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState
 from app.storage.settings import Settings
+from app.ui.context_menu import EditMenu
 from scraper import SurDeep_imgthread
 from scraper.http_client import safe_url
 
@@ -80,6 +81,16 @@ class MainWindow:
         self.status_var = tk.StringVar(value="URLを入力して検索してください")
         ttk.Label(self.root, textvariable=self.status_var, anchor=tk.W, padding=(8, 4)).pack(side=tk.BOTTOM, fill=tk.X)
 
+        # 表示中の画像の URL。選択してコピーできる(右クリックでもコピーできる)
+        urlbar = ttk.Frame(self.root, padding=(8, 0))
+        urlbar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(urlbar, text="画像URL").pack(side=tk.LEFT)
+        self.image_url_var = tk.StringVar()
+        self.image_url_entry = ttk.Entry(urlbar, textvariable=self.image_url_var, state="readonly")
+        self.image_url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        self._url_menu = EditMenu(self.url_entry, paste=True)
+        self._image_url_menu = EditMenu(self.image_url_entry, paste=False, copy_all_when_no_selection=True)
+
         nav = ttk.Frame(self.root, padding=(8, 4))
         nav.pack(side=tk.BOTTOM, fill=tk.X)
         self.back_button = ttk.Button(nav, text="◀ BACK", command=self.on_prev)
@@ -108,8 +119,8 @@ class MainWindow:
         self.root.bind("<Right>", lambda _event: self._on_key(self.on_next))
 
     def _on_key(self, action: Callable[[], None]) -> None:
-        # URL入力中のカーソル移動(左右キー)を前後移動として扱わない
-        if self.root.focus_get() is self.url_entry:
+        # URL入力中・画像URLの選択中のカーソル移動(左右キー)を前後移動として扱わない
+        if self.root.focus_get() in (self.url_entry, self.image_url_entry):
             return
         action()
 
@@ -166,6 +177,7 @@ class MainWindow:
         logger.info("search finished: %d image URLs", len(urls))
         if not urls:
             self._clear_image("画像が見つかりませんでした(0件)")
+            self.image_url_var.set("")
             self.status_var.set("画像が見つかりませんでした(0件)")
             self._update_position()
             return
@@ -242,6 +254,7 @@ class MainWindow:
     def _show_current(self, note: str = "") -> None:
         self._update_position()
         url = self.state.current_url
+        self.image_url_var.set(url or "")
         if url is None:
             return
         self._image_token += 1
