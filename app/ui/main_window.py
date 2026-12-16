@@ -13,7 +13,7 @@ from tkinter import messagebox, ttk
 from PIL import Image, ImageTk
 
 from app.services.background import BackgroundRunner
-from app.services.image_loader import fit_size, load_image
+from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
 from app.services.viewer_state import ViewerState
 from app.storage.settings import Settings
@@ -35,13 +35,14 @@ class MainWindow:
         settings: Settings,
         runner: BackgroundRunner | None = None,
         collect: Callable[[str], list[str]] = SurDeep_imgthread,
-        image_loader: Callable[[str, str | None], Image.Image] = load_image,
+        image_loader: Callable[[str, str | None], Image.Image] | None = None,
     ) -> None:
         self.root = root
         self.runner = runner or BackgroundRunner()
         self.state = ViewerState()
         self._collect = collect
-        self._image_loader = image_loader
+        # 既定の読み込みは、設定の条件(小さい画像・極端な縦横比)に合わない画像を除外する
+        self._image_loader = image_loader or partial(load_image, limits=settings.image_limits())
         self._source_url: str | None = None  # 収集元のページ URL。画像取得の Referer に使う
         self._direction = 1  # 直前の移動方向(1=次、-1=前)。読み込みに失敗したとき、この向きに自動で進む
 
@@ -202,24 +203,27 @@ class MainWindow:
             return
         reason = describe_error(exc)
         self.state.mark_failed(reason)
-        logger.warning("image load failed: %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
+        if isinstance(exc, ImageExcludedError):
+            logger.info("image excluded: %s (%s)", safe_url(url), reason)
+        else:
+            logger.warning("image load failed: %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
         self._update_position()
         if self.state.all_failed:
-            self._clear_image("すべての画像を読み込めませんでした")
-            self.status_var.set(f"読み込み失敗: {url} ({reason})。すべての画像({self.state.count}件)が失敗しました")
+            self._clear_image("表示できる画像がありませんでした")
+            self.status_var.set(f"スキップ: {url} ({reason})。すべての画像({self.state.count}件)を表示できませんでした")
             return
-        # 失敗した画像は、直前の移動方向の次の画像へ自動で進む
+        # 読み込めない画像と除外した画像は、直前の移動方向の次の画像へ自動で進む
         if self._direction > 0:
             self.state.next()
         else:
             self.state.prev()
-        self._show_current(f"(直前の画像は読み込めず飛ばしました: {reason})")
+        self._show_current(f"(直前の画像を飛ばしました: {reason})")
 
     def _update_position(self) -> None:
         number = self.state.index + 1 if self.state.count else 0
         text = f"{number} / {self.state.count}"
         if self.state.failed_count:
-            text += f"(読み込み失敗 {self.state.failed_count}件)"
+            text += f"(スキップ {self.state.failed_count}件)"
         self.position_var.set(text)
 
     def _clear_image(self, message: str) -> None:

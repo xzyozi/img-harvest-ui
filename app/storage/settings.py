@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from app.services.image_loader import DEFAULT_ASPECT_HIGH, DEFAULT_ASPECT_LOW, DEFAULT_SMALL_WIDTH, ImageLimits
 from scraper.http_client import HttpConfig
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,16 @@ class Settings:
     send_referer: bool = _HTTP.send_referer
     # [collect]
     include_svg: bool = False
+    # [display] 除外する画像の条件(既定値は旧版 SC_Viewer v13 と同じ)
+    small_width: int = DEFAULT_SMALL_WIDTH  # この幅(px)以下は除外。0 で無効
+    aspect_low: float = DEFAULT_ASPECT_LOW  # 高さ/幅 がこの値以下は除外
+    aspect_high: float = DEFAULT_ASPECT_HIGH  # 高さ/幅 がこの値以上は除外
     # [logging]
     log_level: str = "INFO"
     log_to_file: bool = True
+
+    def image_limits(self) -> ImageLimits:
+        return ImageLimits(self.small_width, self.aspect_low, self.aspect_high)
 
     def http_config(self) -> HttpConfig:
         return HttpConfig(
@@ -68,6 +76,9 @@ _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "page_interval_sec": ("http", "page_interval", "non_negative_float"),
     "send_referer": ("http", "send_referer", "bool"),
     "include_svg": ("collect", "include_svg", "bool"),
+    "small_width": ("display", "small_width", "non_negative_int"),
+    "aspect_low": ("display", "aspect_low", "positive_float"),
+    "aspect_high": ("display", "aspect_high", "positive_float"),
     "log_level": ("logging", "level", "log_level"),
     "log_to_file": ("logging", "to_file", "bool"),
 }
@@ -81,6 +92,11 @@ def _read(parser: configparser.ConfigParser, section: str, key: str, kind: str) 
         value_int = parser.getint(section, key)
         if value_int <= 0:
             raise ValueError("1 以上の整数が必要")
+        return value_int
+    if kind == "non_negative_int":
+        value_int = parser.getint(section, key)
+        if value_int < 0:
+            raise ValueError("0 以上の整数が必要")
         return value_int
     if kind in ("positive_float", "non_negative_float"):
         value_float = parser.getfloat(section, key)
@@ -125,4 +141,9 @@ def load_settings(path: Path = DEFAULT_CONFIG_PATH) -> Settings:
             continue  # 指定がない項目は、既定値のまま(警告しない)
         except (configparser.Error, ValueError) as exc:
             logger.warning("設定 [%s] %s が不正なため、既定値を使う: %s", section, key, exc)
+    if values.get("aspect_low", DEFAULT_ASPECT_LOW) >= values.get("aspect_high", DEFAULT_ASPECT_HIGH):
+        # 範囲が空(または逆転)だと、すべての画像を除外してしまう
+        logger.warning("設定 [display] aspect_low は aspect_high より小さい必要があるため、2つとも既定値を使う")
+        values.pop("aspect_low", None)
+        values.pop("aspect_high", None)
     return Settings(**values)
