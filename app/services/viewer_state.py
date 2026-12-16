@@ -54,6 +54,10 @@ class ViewerState:
         if self._urls:
             self._failed[self._index] = reason
 
+    def clear_failed(self) -> None:
+        """現在位置の失敗の記録を消す。番号指定で戻って読み込み直し、表示できたときに使う。"""
+        self._failed.pop(self._index, None)
+
     def next(self) -> None:
         self._step(1)
 
@@ -75,3 +79,16 @@ class ViewerState:
             self._index = number - 1
             return True
         return False
+
+
+def parse_jump_number(text: str, count: int) -> int:
+    """入力された文字列を、1〜count の番号として解釈する。不正なら、利用者向けの理由つきで ValueError。"""
+    if count <= 0:
+        raise ValueError("移動できる画像がありません")
+    try:
+        number = int(text.strip())  # 全角の数字も受け付ける
+    except ValueError:
+        raise ValueError(f"番号は 1〜{count} の整数で入力してください") from None
+    if not 1 <= number <= count:
+        raise ValueError(f"番号は 1〜{count} の範囲で入力してください")
+    return number
