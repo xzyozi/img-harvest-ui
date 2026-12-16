@@ -43,6 +43,7 @@ class MainWindow:
         self._collect = collect
         self._image_loader = image_loader
         self._source_url: str | None = None  # 収集元のページ URL。画像取得の Referer に使う
+        self._direction = 1  # 直前の移動方向(1=次、-1=前)。読み込みに失敗したとき、この向きに自動で進む
 
         self._search_token = 0
         self._image_token = 0
@@ -144,6 +145,7 @@ class MainWindow:
             return
         self.search_button.state(["!disabled"])
         self.state.load(urls)
+        self._direction = 1
         logger.info("search finished: %d image URLs", len(urls))
         if not urls:
             self._clear_image("画像が見つかりませんでした(0件)")
@@ -164,21 +166,23 @@ class MainWindow:
     # --- 表示 ---
 
     def on_next(self) -> None:
+        self._direction = 1
         self.state.next()
         self._show_current()
 
     def on_prev(self) -> None:
+        self._direction = -1
         self.state.prev()
         self._show_current()
 
-    def _show_current(self) -> None:
+    def _show_current(self, note: str = "") -> None:
         self._update_position()
         url = self.state.current_url
         if url is None:
             return
         self._image_token += 1
         token = self._image_token
-        self.status_var.set(f"読み込み中: {url}")
+        self.status_var.set(f"読み込み中: {url}{note}")
         self.runner.submit(
             partial(self._image_loader, url, self._source_url),
             partial(self._on_image_loaded, token, url),
@@ -196,13 +200,27 @@ class MainWindow:
     def _on_image_error(self, token: int, url: str, exc: Exception) -> None:
         if token != self._image_token:
             return
-        self._clear_image("画像を読み込めませんでした")
-        self.status_var.set(f"読み込み失敗: {url} ({describe_error(exc)})")
+        reason = describe_error(exc)
+        self.state.mark_failed(reason)
         logger.warning("image load failed: %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
+        self._update_position()
+        if self.state.all_failed:
+            self._clear_image("すべての画像を読み込めませんでした")
+            self.status_var.set(f"読み込み失敗: {url} ({reason})。すべての画像({self.state.count}件)が失敗しました")
+            return
+        # 失敗した画像は、直前の移動方向の次の画像へ自動で進む
+        if self._direction > 0:
+            self.state.next()
+        else:
+            self.state.prev()
+        self._show_current(f"(直前の画像は読み込めず飛ばしました: {reason})")
 
     def _update_position(self) -> None:
         number = self.state.index + 1 if self.state.count else 0
-        self.position_var.set(f"{number} / {self.state.count}")
+        text = f"{number} / {self.state.count}"
+        if self.state.failed_count:
+            text += f"(読み込み失敗 {self.state.failed_count}件)"
+        self.position_var.set(text)
 
     def _clear_image(self, message: str) -> None:
         self._image = None
