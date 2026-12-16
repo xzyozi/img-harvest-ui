@@ -9,7 +9,7 @@ from functools import partial
 import logging
 import sqlite3
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -23,6 +23,7 @@ from app.storage.history import HistoryStore
 from app.storage.settings import DEFAULT_THEME, Settings
 from app.ui.context_menu import EditMenu
 from app.ui.history_dialog import HistoryDialog
+from app.ui.input_dialog import ask_text
 from app.ui.theme import THEMES, apply_ttk_theme, menu_options
 from scraper import SurDeep_imgthread
 from scraper.http_client import safe_url
@@ -347,7 +348,7 @@ class MainWindow:
         self._show_current()
 
     def _ask_number(self, prompt: str) -> str | None:
-        return simpledialog.askstring("ジャンプ", prompt, parent=self.root)
+        return ask_text(self.root, "ジャンプ", prompt, self.theme)
 
     # --- 外部ブラウザ ---
 
