@@ -45,6 +45,8 @@ class Settings:
     small_width: int = DEFAULT_SMALL_WIDTH  # この幅(px)以下は除外。0 で無効
     aspect_low: float = DEFAULT_ASPECT_LOW  # 高さ/幅 がこの値以下は除外
     aspect_high: float = DEFAULT_ASPECT_HIGH  # 高さ/幅 がこの値以上は除外
+    # [browser] 画像のURLを開くブラウザの実行ファイル。空なら既定のブラウザ
+    browser_path: str = ""
     # [logging]
     log_level: str = "INFO"
     log_to_file: bool = True
@@ -79,6 +81,7 @@ _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "small_width": ("display", "small_width", "non_negative_int"),
     "aspect_low": ("display", "aspect_low", "positive_float"),
     "aspect_high": ("display", "aspect_high", "positive_float"),
+    "browser_path": ("browser", "path", "path_text"),
     "log_level": ("logging", "level", "log_level"),
     "log_to_file": ("logging", "to_file", "bool"),
 }
@@ -110,6 +113,11 @@ def _read(parser: configparser.ConfigParser, section: str, key: str, kind: str) 
         if text.upper() not in LOG_LEVELS:
             raise ValueError(f"{'/'.join(LOG_LEVELS)} のいずれかが必要")
         return text.upper()
+    if kind == "path_text":
+        # 空は「指定なし」。実在するかは、使うときに確認する(設定の読み込みでは確認しない)
+        if not text.isprintable():
+            raise ValueError("印字可能な文字だけが必要")
+        return text.strip('"')  # エクスプローラーの「パスのコピー」は、引用符で囲まれる
     if kind == "header_text":
         # HTTP ヘッダーに入れるため、ASCII の印字可能文字だけを許す(改行の混入と、送信時の文字コードエラーを防ぐ)
         if not text or not text.isascii() or not text.isprintable():
