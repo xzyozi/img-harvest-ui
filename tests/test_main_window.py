@@ -426,3 +426,172 @@ def test_shutdown_cancels_the_scheduled_step(make_window: WindowFactory) -> None
     window.shutdown()
 
     assert window._play_job is None
+
+
+# --- 右クリックメニュー(コピー / 貼り付け) ---
+
+
+def _menu_labels(menu: tk.Menu) -> list[str]:
+    last = menu.index(tk.END)
+    return [] if last is None else [menu.entrycget(i, "label") for i in range(last + 1)]
+
+
+def _menu_states(menu: tk.Menu) -> list[str]:
+    last = menu.index(tk.END)
+    return [] if last is None else [str(menu.entrycget(i, "state")) for i in range(last + 1)]
+
+
+def test_url_entry_menu_has_copy_and_paste(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert _menu_labels(window._url_menu.menu) == ["コピー", "貼り付け"]
+    assert window.url_entry.bind("<Button-3>")  # 右クリックで開く
+
+
+def test_right_click_opens_the_menu_at_the_pointer_after_refreshing(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    window, _ = _window_with(make_window, URLS)
+    menu = window._url_menu
+    shown: list[tuple[int, int]] = []
+    monkeypatch.setattr(menu.menu, "tk_popup", lambda x, y: shown.append((x, y)))  # 実際のポップアップは終了までブロックする
+    window.url_var.set("https://example.com")
+    window.url_entry.selection_range(0, 5)
+
+    result = menu._popup(SimpleNamespace(x_root=120, y_root=45))  # type: ignore[arg-type]
+
+    assert shown == [(120, 45)]
+    assert result == "break"
+    assert _menu_states(menu.menu)[0] == "normal"  # 開く直前に、選択ありの状態へ更新される
+
+
+def test_image_url_menu_has_only_copy(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert _menu_labels(window._image_url_menu.menu) == ["コピー"]
+    assert str(window.image_url_entry.cget("state")) == "readonly"
+
+
+def test_copy_puts_the_selected_text_on_the_clipboard(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.url_entry.selection_range(8, 19)  # example.com
+    window._url_menu.copy()
+
+    assert window.root.clipboard_get() == "example.com"
+
+
+def test_copy_without_selection_does_nothing_for_the_input(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.root.clipboard_clear()
+    window.root.clipboard_append("before")
+    window.url_var.set("https://example.com/page")
+    window.url_entry.selection_clear()
+    window._url_menu.copy()
+
+    assert window.root.clipboard_get() == "before"
+
+
+def test_copy_without_selection_copies_the_whole_image_url(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.image_url_var.set(URLS[1])
+    window.image_url_entry.selection_clear()
+    window._image_url_menu.copy()
+
+    assert window.root.clipboard_get() == URLS[1]
+
+
+def test_paste_inserts_at_the_cursor(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com")
+    window.root.clipboard_clear()
+    window.root.clipboard_append("/gallery")
+    window.url_entry.icursor(tk.END)
+    window._url_menu.paste()
+
+    assert window.url_var.get() == "https://example.com/gallery"
+
+
+def test_paste_replaces_the_selection(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.url_var.set("https://old.example.com/a")
+    window.root.clipboard_clear()
+    window.root.clipboard_append("new")
+    window.url_entry.selection_range(8, 11)  # old
+    window.url_entry.icursor(8)
+    window._url_menu.paste()
+
+    assert window.url_var.get() == "https://new.example.com/a"
+
+
+def test_paste_removes_line_breaks_and_surrounding_spaces(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.url_var.set("")
+    window.root.clipboard_clear()
+    window.root.clipboard_append("  https://example.com/a\r\n")
+    window._url_menu.paste()
+
+    assert window.url_var.get() == "https://example.com/a"
+
+
+def test_paste_into_the_readonly_image_url_does_nothing(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.image_url_var.set(URLS[0])
+    window.root.clipboard_clear()
+    window.root.clipboard_append("x")
+    window._image_url_menu.paste()
+
+    assert window.image_url_var.get() == URLS[0]
+
+
+def test_menu_items_follow_the_current_state(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    menu = window._url_menu
+    window.url_var.set("")
+    window.root.clipboard_clear()
+    menu.refresh()
+    assert _menu_states(menu.menu) == ["disabled", "disabled"]  # 選択なし、クリップボードも空
+
+    window.url_var.set("https://example.com")
+    window.url_entry.selection_range(0, 5)
+    window.root.clipboard_append("x")
+    menu.refresh()
+    assert _menu_states(menu.menu) == ["normal", "normal"]
+
+
+def test_image_url_is_shown_for_the_current_image(make_window: WindowFactory) -> None:
+    window, loaded = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+    assert window.image_url_var.get() == URLS[0]
+
+    window.on_next()
+    _wait_until(window, lambda: loaded[-1] == URLS[1])
+    assert window.image_url_var.get() == URLS[1]
+
+
+def test_image_url_is_cleared_when_there_are_no_results(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, [])
+    window.image_url_var.set("stale")
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: "0件" in window.status_var.get())
+
+    assert window.image_url_var.get() == ""
+
+
+def test_arrow_keys_do_not_navigate_while_the_image_url_is_focused(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, _ = _window_with(make_window, URLS)
+    calls: list[str] = []
+    monkeypatch.setattr(window.root, "focus_get", lambda: window.image_url_entry)
+    window._on_key(lambda: calls.append("moved"))
+    assert calls == []
+
+    monkeypatch.setattr(window.root, "focus_get", lambda: None)
+    window._on_key(lambda: calls.append("moved"))
+    assert calls == ["moved"]
