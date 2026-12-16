@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 import os
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 from PIL import Image
 import pytest
@@ -17,6 +17,7 @@ import pytest
 from app.services.autoplay import AutoPlay
 from app.storage.settings import Settings
 from app.ui.main_window import MainWindow
+from app.ui.theme import DARK, LIGHT
 
 REQUIRE_UI_TESTS_ENV = "REQUIRE_UI_TESTS"  # "1" のとき、tkinter を初期化できなければスキップせず失敗にする
 
@@ -969,3 +970,112 @@ def test_keys_are_ignored_while_typing_in_the_interval_field(
     window._on_key(window.on_toggle_play)
 
     assert not window.autoplay.playing
+
+
+# --- テーマ(ダーク / ライト) ---
+
+
+def _theme_menu(window: MainWindow) -> tk.Menu:
+    settings_menu = window.root.nametowidget(window.menubar.entrycget(0, "menu"))
+    return window.root.nametowidget(settings_menu.entrycget(0, "menu"))
+
+
+def test_dark_theme_is_the_default(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert window.theme.name == "dark"
+    assert window.theme_var.get() == "dark"
+    assert str(window.canvas.cget("background")) == DARK.canvas_bg
+
+
+def test_theme_from_the_settings_is_applied_at_start(shared_root: tk.Tk) -> None:
+    window = MainWindow(shared_root, Settings(theme="light"), collect=lambda url: [])
+    try:
+        assert window.theme.name == "light"
+        assert str(window.canvas.cget("background")) == LIGHT.canvas_bg
+        assert str(shared_root.cget("background")) == LIGHT.bg
+    finally:
+        window.shutdown()
+        for child in shared_root.winfo_children():
+            child.destroy()
+
+
+def test_unknown_theme_in_the_settings_falls_back_to_dark(shared_root: tk.Tk) -> None:
+    window = MainWindow(shared_root, Settings(theme="nonexistent"), collect=lambda url: [])
+    try:
+        assert window.theme.name == "dark"
+    finally:
+        window.shutdown()
+        for child in shared_root.winfo_children():
+            child.destroy()
+
+
+def test_switching_to_light_changes_every_colored_part(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.set_theme("light")
+    style = ttk.Style(window.root)
+
+    assert window.theme.name == "light"
+    assert str(window.canvas.cget("background")) == LIGHT.canvas_bg
+    assert str(window.root.cget("background")) == LIGHT.bg
+    assert style.lookup("TLabel", "background") == LIGHT.bg
+    assert style.lookup("TLabel", "foreground") == LIGHT.fg
+    assert style.lookup("TEntry", "fieldbackground") == LIGHT.field_bg
+    assert str(window._url_menu.menu.cget("background")) == LIGHT.field_bg
+
+    window.set_theme("dark")
+    assert str(window.canvas.cget("background")) == DARK.canvas_bg
+    assert style.lookup("TLabel", "background") == DARK.bg
+
+
+def test_switching_theme_recolors_the_message_in_the_image_area(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, [])
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: "0件" in window.status_var.get())
+    item = window.canvas.find_withtag("message")[0]
+    assert str(window.canvas.itemcget(item, "fill")) == DARK.canvas_fg
+
+    window.set_theme("light")
+    assert str(window.canvas.itemcget(item, "fill")) == LIGHT.canvas_fg
+
+
+def test_new_messages_use_the_current_theme_color(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, [])
+    window.set_theme("light")
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: "0件" in window.status_var.get())
+    item = window.canvas.find_withtag("message")[0]
+
+    assert str(window.canvas.itemcget(item, "fill")) == LIGHT.canvas_fg
+
+
+def test_unknown_theme_name_is_ignored(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    window.set_theme("nonexistent")
+
+    assert window.theme.name == "dark"
+    assert str(window.canvas.cget("background")) == DARK.canvas_bg
+
+
+def test_settings_menu_switches_the_theme(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+    menu = _theme_menu(window)
+
+    assert [menu.entrycget(i, "label") for i in range(2)] == ["ダーク", "ライト"]
+    menu.invoke(1)  # ライト
+    assert window.theme.name == "light"
+    assert window.theme_var.get() == "light"
+    menu.invoke(0)  # ダーク
+    assert window.theme.name == "dark"
+
+
+def test_theme_switch_keeps_the_displayed_image_and_playback(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    image = window._image
+    window.set_theme("light")
+
+    assert window._image is image
+    assert window.autoplay.playing

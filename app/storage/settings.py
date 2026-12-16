@@ -23,6 +23,8 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "data" / "config.ini"
 DEFAULT_LOG_DIR = PROJECT_ROOT / "data" / "logs"
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+THEME_NAMES = ("dark", "light")  # app.ui.theme.THEMES のキーと一致させる(テストで確認する)
+DEFAULT_THEME = "dark"  # 旧版の既定(DarkTeal6)がダークのため
 _HTTP = HttpConfig()  # 通信設定の既定値は HttpConfig を正とする
 _MB = 1024 * 1024
 
@@ -31,6 +33,7 @@ _MB = 1024 * 1024
 class Settings:
     window_width: int = 1000
     window_height: int = 700
+    theme: str = DEFAULT_THEME  # "dark" または "light"。メニューから切り替えられるが、保存はしない
     # [http]
     user_agent: str = _HTTP.user_agent
     connect_timeout: float = _HTTP.connect_timeout
@@ -70,6 +73,7 @@ class Settings:
 _INI_KEYS: dict[str, tuple[str, str, str]] = {
     "window_width": ("window", "width", "positive_int"),
     "window_height": ("window", "height", "positive_int"),
+    "theme": ("window", "theme", "theme"),
     "user_agent": ("http", "user_agent", "header_text"),
     "connect_timeout": ("http", "connect_timeout", "positive_float"),
     "read_timeout": ("http", "read_timeout", "positive_float"),
@@ -113,6 +117,10 @@ def _read(parser: configparser.ConfigParser, section: str, key: str, kind: str) 
         if text.upper() not in LOG_LEVELS:
             raise ValueError(f"{'/'.join(LOG_LEVELS)} のいずれかが必要")
         return text.upper()
+    if kind == "theme":
+        if text.lower() not in THEME_NAMES:
+            raise ValueError(f"{'/'.join(THEME_NAMES)} のいずれかが必要")
+        return text.lower()
     if kind == "path_text":
         # 空は「指定なし」。実在するかは、使うときに確認する(設定の読み込みでは確認しない)
         if not text.isprintable():
