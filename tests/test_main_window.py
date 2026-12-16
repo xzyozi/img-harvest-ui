@@ -184,17 +184,82 @@ def test_stale_search_result_is_ignored(make_window: WindowFactory) -> None:
     assert window.state.count == 0
 
 
-def test_image_error_shows_status_and_keeps_navigation(make_window: WindowFactory) -> None:
+def test_image_error_skips_to_the_next_image(make_window: WindowFactory) -> None:
+    loaded: list[str] = []
+
+    def loader(url: str, referer: str | None) -> Image.Image:
+        loaded.append(url)
+        if url == URLS[0]:
+            raise OSError("decode failed")
+        return Image.new("RGB", (40, 30), "blue")
+
+    window = make_window(collect=lambda url: URLS, image_loader=loader)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+
+    assert loaded == [URLS[0], URLS[1]]  # 失敗した先頭の次へ自動で進む
+    assert window.position_var.get() == "2 / 3(読み込み失敗 1件)"
+    assert window.state.failures()[0][0] == URLS[0]
+
+
+def test_image_error_while_going_back_skips_backwards(make_window: WindowFactory) -> None:
+    loaded: list[str] = []
+
+    def loader(url: str, referer: str | None) -> Image.Image:
+        loaded.append(url)
+        if url == URLS[2]:
+            raise OSError("decode failed")
+        return Image.new("RGB", (40, 30), "blue")
+
+    window = make_window(collect=lambda url: URLS, image_loader=loader)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    window.on_prev()  # 先頭から戻ると 3 枚目(失敗する)
+    _wait_until(window, lambda: loaded[-1] == URLS[1] and window._image is not None)
+
+    assert loaded[1:] == [URLS[2], URLS[1]]  # 戻る向きのまま 2 枚目へ
+    assert window.position_var.get() == "2 / 3(読み込み失敗 1件)"
+
+
+def test_navigation_does_not_revisit_a_failed_image(make_window: WindowFactory) -> None:
+    loaded: list[str] = []
+
+    def loader(url: str, referer: str | None) -> Image.Image:
+        loaded.append(url)
+        if url == URLS[1]:
+            raise OSError("decode failed")
+        return Image.new("RGB", (40, 30), "blue")
+
+    window = make_window(collect=lambda url: URLS, image_loader=loader)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    window.on_next()  # 2 枚目は失敗し、3 枚目へ進む
+    _wait_until(window, lambda: loaded[-1] == URLS[2])
+    window.on_prev()  # 失敗した 2 枚目を飛ばして 1 枚目へ
+    _wait_until(window, lambda: loaded[-1] == URLS[0] and len(loaded) == 4)
+
+    assert loaded == [URLS[0], URLS[1], URLS[2], URLS[0]]
+
+
+def test_all_images_failing_stops_and_reports(make_window: WindowFactory) -> None:
+    loaded: list[str] = []
+
     def failing_loader(url: str, referer: str | None) -> Image.Image:
+        loaded.append(url)
         raise OSError("decode failed")
 
     window = make_window(collect=lambda url: URLS, image_loader=failing_loader)
     window.url_var.set("https://example.com/page")
     window.on_search()
-    _wait_until(window, lambda: "読み込み失敗" in window.status_var.get())
+    _wait_until(window, lambda: window.state.all_failed)
+    _wait_until(window, lambda: "すべての画像" in window.status_var.get())
 
+    assert loaded == URLS  # 1回ずつ試して止まる(無限に繰り返さない)
     assert window._image is None
-    assert window.position_var.get() == "1 / 3"
+    assert window.position_var.get().endswith("(読み込み失敗 3件)")
 
 
 def test_on_close_stops_polling_and_destroys_root(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
