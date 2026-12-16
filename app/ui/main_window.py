@@ -124,6 +124,21 @@ class MainWindow:
         self.canvas.bind("<Configure>", lambda _event: self._schedule_render())
         self.root.bind("<Left>", lambda _event: self._on_key(self.on_prev))
         self.root.bind("<Right>", lambda _event: self._on_key(self.on_next))
+        self.root.bind("<space>", lambda _event: self._on_key(self.on_toggle_play))
+        self.root.bind("<Escape>", lambda _event: self.on_escape())
+        # ボタンにキーボードのフォーカスを渡さない。フォーカス中のボタンは Space で押されるため、
+        # Space(再生/停止)と二重に反応してしまう。ボタンはマウスで操作し、キーは上のショートカットを使う
+        for button in (
+            self.search_button,
+            self.web_button,
+            self.back_button,
+            self.position_button,
+            self.next_button,
+            self.play_button,
+            self.play_back_button,
+            self.stop_button,
+        ):
+            button.configure(takefocus=False)
 
     def _on_key(self, action: Callable[[], None]) -> None:
         # URL入力中・画像URLの選択中のカーソル移動(左右キー)を前後移動として扱わない
@@ -268,6 +283,19 @@ class MainWindow:
         self.autoplay.stop()
         self._cancel_tick()
         self._update_position()
+
+    def on_toggle_play(self) -> None:
+        """Space: 再生中なら止め、停止中なら直前の向き(初めは順方向)で再生を始める。"""
+        if self.autoplay.playing:
+            self.on_stop()
+        else:
+            self._start_play(self.autoplay.direction)
+
+    def on_escape(self) -> None:
+        """Esc: 再生を止めて、URL の入力欄へ戻る(一覧画面ができるまでの「一覧へ戻る」)。"""
+        self.on_stop()
+        self.url_entry.focus_set()
+        self.url_entry.selection_range(0, tk.END)
 
     def _start_play(self, direction: int) -> None:
         if self.state.count - self.state.failed_count < 2:
