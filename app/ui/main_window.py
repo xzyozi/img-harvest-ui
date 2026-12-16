@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
+from app.services.autoplay import AutoPlay
 from app.services.background import BackgroundRunner
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
@@ -36,6 +37,7 @@ class MainWindow:
         runner: BackgroundRunner | None = None,
         collect: Callable[[str], list[str]] = SurDeep_imgthread,
         image_loader: Callable[[str, str | None], Image.Image] | None = None,
+        autoplay: AutoPlay | None = None,
     ) -> None:
         self.root = root
         self.runner = runner or BackgroundRunner()
@@ -45,6 +47,9 @@ class MainWindow:
         self._image_loader = image_loader or partial(load_image, limits=settings.image_limits())
         self._source_url: str | None = None  # 収集元のページ URL。画像取得の Referer に使う
         self._direction = 1  # 直前の移動方向(1=次、-1=前)。読み込みに失敗したとき、この向きに自動で進む
+        self.autoplay = autoplay or AutoPlay()
+        self._play_job: str | None = None
+        self._loading = False  # 画像の読み込み中。自動再生は、読み込み中は次へ進まない
 
         self._search_token = 0
         self._image_token = 0
@@ -84,6 +89,15 @@ class MainWindow:
         self.next_button = ttk.Button(nav, text="NEXT ▶", command=self.on_next)
         self.next_button.pack(side=tk.RIGHT)
 
+        play = ttk.Frame(self.root, padding=(8, 0))
+        play.pack(side=tk.BOTTOM, fill=tk.X)
+        self.play_button = ttk.Button(play, text="▶ 再生(押すたびに遅く)", command=self.on_play_forward)
+        self.play_button.pack(side=tk.LEFT)
+        self.play_back_button = ttk.Button(play, text="◀ 逆再生(押すたびに遅く)", command=self.on_play_backward)
+        self.play_back_button.pack(side=tk.LEFT, padx=4)
+        self.stop_button = ttk.Button(play, text="■ STOP", command=self.on_stop)
+        self.stop_button.pack(side=tk.LEFT)
+
         self.canvas = tk.Canvas(self.root, background=CANVAS_BG, highlightthickness=0)
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
@@ -115,6 +129,7 @@ class MainWindow:
         if self._resize_job is not None:
             self.root.after_cancel(self._resize_job)
             self._resize_job = None
+        self._cancel_tick()
         self.runner.shutdown()
 
     def on_close(self) -> None:
@@ -145,6 +160,7 @@ class MainWindow:
             logger.debug("stale search result ignored (token=%d, current=%d)", token, self._search_token)
             return
         self.search_button.state(["!disabled"])
+        self.on_stop()  # 一覧が差し替わるため、再生は止める
         self.state.load(urls)
         self._direction = 1
         logger.info("search finished: %d image URLs", len(urls))
@@ -167,13 +183,60 @@ class MainWindow:
     # --- 表示 ---
 
     def on_next(self) -> None:
+        self.on_stop()  # 手動の移動は、再生を止める(旧版と同じ)
         self._direction = 1
         self.state.next()
         self._show_current()
 
     def on_prev(self) -> None:
+        self.on_stop()
         self._direction = -1
         self.state.prev()
+        self._show_current()
+
+    # --- 自動再生 ---
+
+    def on_play_forward(self) -> None:
+        self._start_play(1)
+
+    def on_play_backward(self) -> None:
+        self._start_play(-1)
+
+    def on_stop(self) -> None:
+        self.autoplay.stop()
+        self._cancel_tick()
+        self._update_position()
+
+    def _start_play(self, direction: int) -> None:
+        if self.state.count - self.state.failed_count < 2:
+            self.status_var.set("再生できる画像が2枚以上ありません")
+            return
+        self.autoplay.start(direction)
+        self._direction = direction
+        self._schedule_tick()
+        self._update_position()
+        logger.info("autoplay: %s", self.autoplay.describe())
+
+    def _schedule_tick(self) -> None:
+        self._cancel_tick()
+        interval = self.autoplay.interval_ms
+        if interval is not None:
+            self._play_job = self.root.after(interval, self._tick)
+
+    def _cancel_tick(self) -> None:
+        if self._play_job is not None:
+            self.root.after_cancel(self._play_job)
+            self._play_job = None
+
+    def _tick(self) -> None:
+        self._play_job = None
+        if not self.autoplay.playing or self._loading:
+            return  # 読み込み中なら、表示できた時点で次の予約をする
+        self._direction = self.autoplay.direction
+        if self._direction > 0:
+            self.state.next()
+        else:
+            self.state.prev()
         self._show_current()
 
     def _show_current(self, note: str = "") -> None:
@@ -183,6 +246,7 @@ class MainWindow:
             return
         self._image_token += 1
         token = self._image_token
+        self._loading = True
         self.status_var.set(f"読み込み中: {url}{note}")
         self.runner.submit(
             partial(self._image_loader, url, self._source_url),
@@ -194,9 +258,12 @@ class MainWindow:
         if token != self._image_token:
             return
         self._image = image
+        self._loading = False
         self.status_var.set(url)
         logger.debug("image loaded: %s %dx%d", safe_url(url), image.width, image.height)
         self._render()
+        if self.autoplay.playing:
+            self._schedule_tick()  # 表示できてから、間隔を数える
 
     def _on_image_error(self, token: int, url: str, exc: Exception) -> None:
         if token != self._image_token:
@@ -209,6 +276,8 @@ class MainWindow:
             logger.warning("image load failed: %s (%s: %s)", safe_url(url), type(exc).__name__, exc)
         self._update_position()
         if self.state.all_failed:
+            self._loading = False
+            self.on_stop()
             self._clear_image("表示できる画像がありませんでした")
             self.status_var.set(f"スキップ: {url} ({reason})。すべての画像({self.state.count}件)を表示できませんでした")
             return
@@ -224,6 +293,8 @@ class MainWindow:
         text = f"{number} / {self.state.count}"
         if self.state.failed_count:
             text += f"(スキップ {self.state.failed_count}件)"
+        if self.autoplay.playing:
+            text += f"  {self.autoplay.describe()}"
         self.position_var.set(text)
 
     def _clear_image(self, message: str) -> None:
