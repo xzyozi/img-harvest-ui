@@ -668,3 +668,130 @@ def test_web_button_exists_next_to_the_image_url(make_window: WindowFactory) -> 
     window, _ = _window_with(make_window, URLS)
 
     assert str(window.web_button.cget("text")) == "Webで開く"
+
+
+# --- 番号指定のジャンプ ---
+
+
+def _answer(window: MainWindow, monkeypatch: pytest.MonkeyPatch, answer: str | None) -> list[str]:
+    prompts: list[str] = []
+
+    def ask(prompt: str) -> str | None:
+        prompts.append(prompt)
+        return answer
+
+    monkeypatch.setattr(window, "_ask_number", ask)
+    return prompts
+
+
+def test_jump_moves_to_the_number_and_loads_it(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    window, loaded = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    prompts = _answer(window, monkeypatch, "3")
+    window.on_jump()
+    _wait_until(window, lambda: loaded[-1] == URLS[2])
+
+    assert window.position_var.get() == "3 / 3"
+    assert "1〜3" in prompts[0]
+
+
+def test_jump_can_reach_the_last_number(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    window, loaded = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    _answer(window, monkeypatch, "３")  # 全角
+    window.on_jump()
+
+    assert window.state.index == 2
+
+
+@pytest.mark.parametrize("answer", ["0", "4", "abc", "1.5"])
+def test_invalid_jump_shows_a_warning_and_stays(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda title, message: warnings.append((title, message)))
+    window, loaded = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    _answer(window, monkeypatch, answer)
+    window.on_jump()
+
+    assert len(warnings) == 1
+    assert window.state.index == 0
+    assert len(loaded) == 1  # 読み込み直さない
+
+
+@pytest.mark.parametrize("answer", [None, "", "   "])
+def test_cancelled_or_empty_jump_does_nothing(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a: pytest.fail("警告は出さない"))
+    window, loaded = _window_with(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: len(loaded) == 1)
+    _answer(window, monkeypatch, answer)
+    window.on_jump()
+
+    assert window.state.index == 0
+    assert len(loaded) == 1
+
+
+def test_jump_without_images_does_not_ask(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    window, _ = _window_with(make_window, [])
+    prompts = _answer(window, monkeypatch, "1")
+    window.on_jump()
+
+    assert prompts == []
+    assert "移動できる画像がありません" in window.status_var.get()
+
+
+def test_jump_stops_playback(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_forward()
+    _answer(window, monkeypatch, "2")
+    window.on_jump()
+
+    assert not window.autoplay.playing
+    assert window._play_job is None
+
+
+def test_position_display_is_a_button_that_opens_the_jump(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, _ = _window_with(make_window, URLS)
+    asked: list[str] = []
+    monkeypatch.setattr(window, "on_jump", lambda: asked.append("jump"))
+    window.position_button.configure(command=window.on_jump)
+    window.position_button.invoke()
+
+    assert asked == ["jump"]
+    assert str(window.position_button.cget("textvariable")) == str(window.position_var)
+
+
+def test_jumping_back_to_a_failed_image_retries_it_and_clears_the_record(make_window: WindowFactory) -> None:
+    attempts: list[str] = []
+    healthy = [False]
+
+    def loader(url: str, referer: str | None) -> Image.Image:
+        attempts.append(url)
+        if url == URLS[0] and not healthy[0]:
+            raise OSError("temporary")
+        return Image.new("RGB", (40, 30), "blue")
+
+    window = make_window(collect=lambda url: URLS, image_loader=loader)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+    assert window.state.failed_count == 1  # 1枚目は失敗し、2枚目が表示されている
+
+    healthy[0] = True
+    window.jump_to(1)
+    _wait_until(window, lambda: window._image is not None and window.state.index == 0 and window.state.failed_count == 0)
+
+    assert attempts[-1] == URLS[0]

@@ -1,4 +1,6 @@
-from app.services.viewer_state import ViewerState
+import pytest
+
+from app.services.viewer_state import ViewerState, parse_jump_number
 
 
 def _state(*urls: str) -> ViewerState:
@@ -135,3 +137,36 @@ def test_mark_failed_on_empty_state_is_noop() -> None:
     state.mark_failed("x")
     assert state.failed_count == 0
     assert not state.all_failed
+
+
+def test_clear_failed_removes_only_the_current_record() -> None:
+    state = _state("a", "b", "c")
+    state.mark_failed("x")  # a
+    state.jump(3)
+    state.mark_failed("y")  # c
+    state.clear_failed()
+    assert [url for url, _ in state.failures()] == ["a"]
+    state.clear_failed()  # 記録がなくても何も起きない
+    assert state.failed_count == 1
+
+
+@pytest.mark.parametrize(("text", "expected"), [("1", 1), ("5", 5), (" 3 ", 3), ("３", 3), ("05", 5)])
+def test_parse_jump_number_accepts_numbers_in_range(text: str, expected: int) -> None:
+    assert parse_jump_number(text, 5) == expected  # 最後の番号(5)にも移動できる
+
+
+@pytest.mark.parametrize("text", ["0", "6", "-1", "100"])
+def test_parse_jump_number_rejects_out_of_range_with_the_range(text: str) -> None:
+    with pytest.raises(ValueError, match="1〜5"):
+        parse_jump_number(text, 5)
+
+
+@pytest.mark.parametrize("text", ["", "abc", "1.5", "1 2", "１２abc"])
+def test_parse_jump_number_rejects_non_integers(text: str) -> None:
+    with pytest.raises(ValueError, match="整数"):
+        parse_jump_number(text, 5)
+
+
+def test_parse_jump_number_without_images() -> None:
+    with pytest.raises(ValueError, match="画像がありません"):
+        parse_jump_number("1", 0)

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from functools import partial
 import logging
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 
@@ -17,7 +17,7 @@ from app.services.background import BackgroundRunner
 from app.services.browser import open_url
 from app.services.image_loader import ImageExcludedError, fit_size, load_image
 from app.services.search import describe_error, log_failure, validate_search_url
-from app.services.viewer_state import ViewerState
+from app.services.viewer_state import ViewerState, parse_jump_number
 from app.storage.settings import Settings
 from app.ui.context_menu import EditMenu
 from scraper import SurDeep_imgthread
@@ -101,7 +101,9 @@ class MainWindow:
         self.back_button = ttk.Button(nav, text="◀ BACK", command=self.on_prev)
         self.back_button.pack(side=tk.LEFT)
         self.position_var = tk.StringVar(value="0 / 0")
-        ttk.Label(nav, textvariable=self.position_var, anchor=tk.CENTER).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        # 位置の表示を押すと、番号を指定して移動できる(旧版と同じ)
+        self.position_button = ttk.Button(nav, textvariable=self.position_var, command=self.on_jump)
+        self.position_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
         self.next_button = ttk.Button(nav, text="NEXT ▶", command=self.on_next)
         self.next_button.pack(side=tk.RIGHT)
 
@@ -211,6 +213,33 @@ class MainWindow:
         self.state.prev()
         self._show_current()
 
+    def on_jump(self) -> None:
+        """番号の入力を求め、その番号の画像へ移動する。取り消しは何もしない。不正な入力は理由を表示する。"""
+        count = self.state.count
+        if count == 0:
+            self.status_var.set("移動できる画像がありません")
+            return
+        text = self._ask_number(f"ジャンプする番号を入力してください(1〜{count})")
+        if text is None or not text.strip():
+            return
+        try:
+            number = parse_jump_number(text, count)
+        except ValueError as exc:
+            messagebox.showwarning("番号を確認してください", str(exc))
+            return
+        self.jump_to(number)
+
+    def jump_to(self, number: int) -> None:
+        """1始まりの番号の画像へ移動する。手動の移動なので、再生は止める。"""
+        if not self.state.jump(number):
+            return
+        self.on_stop()
+        self._direction = 1
+        self._show_current()
+
+    def _ask_number(self, prompt: str) -> str | None:
+        return simpledialog.askstring("ジャンプ", prompt, parent=self.root)
+
     # --- 外部ブラウザ ---
 
     def on_open_web(self) -> None:
@@ -293,6 +322,7 @@ class MainWindow:
             return
         self._image = image
         self._loading = False
+        self.state.clear_failed()  # 番号指定で、失敗した画像へ戻って表示できた場合
         self.status_var.set(url)
         logger.debug("image loaded: %s %dx%d", safe_url(url), image.width, image.height)
         self._render()
