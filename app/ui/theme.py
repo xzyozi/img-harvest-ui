@@ -80,6 +80,19 @@ def apply_ttk_theme(style: ttk.Style, theme: Theme) -> None:
         background=[("pressed", theme.button_active), ("active", theme.button_active), ("disabled", theme.bg)],
         foreground=[("disabled", theme.disabled_fg)],
     )
+    style.configure(
+        "Treeview", background=theme.field_bg, fieldbackground=theme.field_bg, foreground=theme.fg, rowheight=24
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", theme.select_bg)],
+        foreground=[("selected", theme.select_fg)],
+    )
+    style.configure("Treeview.Heading", background=theme.button_bg, foreground=theme.fg)
+    style.map("Treeview.Heading", background=[("active", theme.button_active)])
+    for orientation in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        style.configure(orientation, background=theme.button_bg, troughcolor=theme.bg, arrowcolor=theme.fg)
+        style.map(orientation, background=[("active", theme.button_active)])
     for widget in ("TEntry", "TSpinbox"):
         style.configure(widget, fieldbackground=theme.field_bg, foreground=theme.fg, arrowcolor=theme.fg)
         style.map(
