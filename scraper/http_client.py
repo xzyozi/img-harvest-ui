@@ -12,15 +12,16 @@ import logging
 import threading
 import time
 from urllib.parse import urlparse, urlunparse
-from urllib.robotparser import RobotFileParser
 
 from lxml import etree, html
 import requests
 
+from scraper.robots import ALLOW_ALL, DISALLOW_ALL, RobotsRules
+
 logger = logging.getLogger(__name__)
 
 # robots.txt の User-agent 照合に使う製品名。User-Agent ヘッダーの全文とは別に持つ
-# (RobotFileParser は "/" より前の部分で照合するため、"Mozilla/5.0 ..." のままだと "mozilla" になる)
+# (User-Agent ヘッダーの全文だと "mozilla/5.0 ..." になり、サイトの規則に一致しない)
 PRODUCT_TOKEN = "img-harvest-ui"
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (compatible; {PRODUCT_TOKEN}/0.1; +https://github.com/xzyozi/img-harvest-ui)"
 
@@ -234,7 +235,7 @@ _ROBOTS_MAX_ENTRIES = 256
 
 @dataclass
 class _RobotsEntry:
-    parser: RobotFileParser
+    rules: RobotsRules
     expires_at: float
 
 
@@ -242,19 +243,7 @@ _robots_cache: dict[str, _RobotsEntry] = {}
 _robots_lock = threading.Lock()
 
 
-def _disallow_all() -> RobotFileParser:
-    parser = RobotFileParser()
-    parser.parse(["User-agent: *", "Disallow: /"])
-    return parser
-
-
-def _allow_all() -> RobotFileParser:
-    parser = RobotFileParser()
-    parser.parse([])
-    return parser
-
-
-def _fetch_robots(origin: str) -> tuple[RobotFileParser, float]:
+def _fetch_robots(origin: str) -> tuple[RobotsRules, float]:
     """origin の robots.txt を取得して解釈する。(パーサー, 保持する秒数) を返す。"""
     robots_url = f"{origin}/robots.txt"
     try:
@@ -263,38 +252,37 @@ def _fetch_robots(origin: str) -> tuple[RobotFileParser, float]:
             status = response.status_code
             if status >= 500:
                 logger.warning("robots.txt がサーバーエラー(HTTP %s)のため、全体を拒否として扱う: %s", status, origin)
-                return _disallow_all(), _ROBOTS_FAILURE_TTL_SEC
+                return DISALLOW_ALL, _ROBOTS_FAILURE_TTL_SEC
             if status >= 400:
                 logger.debug("robots.txt なし(HTTP %s)のため、全体を許可として扱う: %s", status, origin)
-                return _allow_all(), _ROBOTS_TTL_SEC
+                return ALLOW_ALL, _ROBOTS_TTL_SEC
             body = _read_body(response, _ROBOTS_MAX_BYTES, truncate=True)
         finally:
             response.close()
     except requests.RequestException as exc:
         logger.warning("robots.txt を取得できないため、全体を拒否として扱う: %s (%s)", origin, type(exc).__name__)
-        return _disallow_all(), _ROBOTS_FAILURE_TTL_SEC
+        return DISALLOW_ALL, _ROBOTS_FAILURE_TTL_SEC
 
-    parser = RobotFileParser()
-    parser.parse(body.decode("utf-8", errors="replace").splitlines())
+    rules = RobotsRules(body.decode("utf-8", errors="replace"))
     logger.debug("robots.txt を取得した: %s (%d バイト)", origin, len(body))
-    return parser, _ROBOTS_TTL_SEC
+    return rules, _ROBOTS_TTL_SEC
 
 
-def _robots_for(url: str) -> RobotFileParser:
+def _robots_for(url: str) -> RobotsRules:
     parts = urlparse(url)
     origin = f"{parts.scheme}://{parts.netloc}"
     now = time.monotonic()
     with _robots_lock:
         entry = _robots_cache.get(origin)
         if entry is not None and now < entry.expires_at:
-            return entry.parser
+            return entry.rules
 
-    parser, ttl = _fetch_robots(origin)
+    rules, ttl = _fetch_robots(origin)
     with _robots_lock:
         if len(_robots_cache) >= _ROBOTS_MAX_ENTRIES:
             _robots_cache.pop(next(iter(_robots_cache)))  # 最も古く登録されたものを捨てる
-        _robots_cache[origin] = _RobotsEntry(parser, time.monotonic() + ttl)
-    return parser
+        _robots_cache[origin] = _RobotsEntry(rules, time.monotonic() + ttl)
+    return rules
 
 
 def is_allowed_by_robots(url: str) -> bool:
@@ -307,13 +295,7 @@ def is_allowed_by_robots(url: str) -> bool:
 
 def crawl_delay_for(url: str) -> float | None:
     """robots.txt の Crawl-delay(秒)。指定がなければ None。"""
-    delay = _robots_for(url).crawl_delay(PRODUCT_TOKEN)
-    if delay is None:
-        return None
-    try:
-        return float(delay)
-    except (TypeError, ValueError):
-        return None
+    return _robots_for(url).crawl_delay(PRODUCT_TOKEN)
 
 
 # --- 礼儀正しい取得(robots.txt の確認と、ホストごとの待機) --------------------------------------------------

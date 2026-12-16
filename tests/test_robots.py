@@ -72,6 +72,16 @@ def test_empty_robots_file_allows_all(monkeypatch: pytest.MonkeyPatch) -> None:
     assert http_client.is_allowed_by_robots(f"{ORIGIN}/anything")
 
 
+def test_wildcard_and_end_anchor_rules_are_applied_through_the_fetch_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    # #48: 標準ライブラリの RobotFileParser は `$` と `*` を解釈せず、トップページを拒否していた
+    text = "User-agent: *\nAllow: /$\nAllow: /images\nDisallow: /\nDisallow: /images/*.pdf$\n"
+    _serve_robots(monkeypatch, _robots(text))
+    assert http_client.is_allowed_by_robots(f"{ORIGIN}/")
+    assert http_client.is_allowed_by_robots(f"{ORIGIN}/images/a.png")
+    assert not http_client.is_allowed_by_robots(f"{ORIGIN}/other")
+    assert not http_client.is_allowed_by_robots(f"{ORIGIN}/images/a.pdf")  # 長い方の規則(Disallow)が勝つ
+
+
 def test_robots_larger_than_limit_is_truncated_not_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     body = "User-agent: *\nDisallow: /private/\n" + "# padding\n" * 100_000  # 約 1MB
     _serve_robots(monkeypatch, _robots(body))
