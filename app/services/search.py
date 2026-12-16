@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from PIL import Image, UnidentifiedImageError
 import requests
 
+from app.services.image_loader import ImageExcludedError
 from scraper.http_client import FetchError
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,8 @@ def describe_error(exc: Exception) -> str:
         return (
             f"{exc}。"  # 応答の問題(サイズ超過、HTML ではない、本文が空、robots.txt)。メッセージは日本語で作られている
         )
+    if isinstance(exc, ImageExcludedError):
+        return str(exc)
     if isinstance(exc, Image.DecompressionBombError):
         return "画像が大きすぎるため、読み込みを中止しました。"
     if isinstance(exc, UnidentifiedImageError):

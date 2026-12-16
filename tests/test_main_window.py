@@ -199,8 +199,38 @@ def test_image_error_skips_to_the_next_image(make_window: WindowFactory) -> None
     _wait_until(window, lambda: window._image is not None)
 
     assert loaded == [URLS[0], URLS[1]]  # 失敗した先頭の次へ自動で進む
-    assert window.position_var.get() == "2 / 3(読み込み失敗 1件)"
+    assert window.position_var.get() == "2 / 3(スキップ 1件)"
     assert window.state.failures()[0][0] == URLS[0]
+
+
+def test_default_loader_skips_small_images_by_the_settings(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import image_loader  # noqa: PLC0415
+
+    def png(size: tuple[int, int]) -> bytes:
+        import io  # noqa: PLC0415
+
+        buffer = io.BytesIO()
+        Image.new("RGB", size, "red").save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    sizes = {URLS[0]: (50, 50), URLS[1]: (400, 300), URLS[2]: (1000, 100)}  # 小さい / 通常 / 極端な横長
+    monkeypatch.setattr(image_loader, "fetch_bytes", lambda url, referer=None: png(sizes[url]))
+
+    window = make_window(collect=lambda url: URLS)  # image_loader を渡さない = 既定の読み込み(設定の条件つき)
+    window.url_var.set("https://example.com/page")
+    window.on_search()
+    _wait_until(window, lambda: window._image is not None)
+    assert window.state.index == 1  # 先頭の小さい画像を飛ばして、2番目が表示される
+    assert window._image is not None and window._image.size == (400, 300)
+
+    window.on_next()  # 3番目は極端な横長で除外され、先頭(除外済み)も飛ばして、2番目に戻る
+    _wait_until(window, lambda: window.state.failed_count == 2)
+    _wait_until(window, lambda: window.state.index == 1 and window._image is not None)
+    reasons = [reason for _, reason in window.state.failures()]
+    assert any("小さい" in r for r in reasons) and any("横長" in r for r in reasons)
+    assert window.position_var.get() == "2 / 3(スキップ 2件)"
 
 
 def test_image_error_while_going_back_skips_backwards(make_window: WindowFactory) -> None:
@@ -220,7 +250,7 @@ def test_image_error_while_going_back_skips_backwards(make_window: WindowFactory
     _wait_until(window, lambda: loaded[-1] == URLS[1] and window._image is not None)
 
     assert loaded[1:] == [URLS[2], URLS[1]]  # 戻る向きのまま 2 枚目へ
-    assert window.position_var.get() == "2 / 3(読み込み失敗 1件)"
+    assert window.position_var.get() == "2 / 3(スキップ 1件)"
 
 
 def test_navigation_does_not_revisit_a_failed_image(make_window: WindowFactory) -> None:
@@ -259,7 +289,7 @@ def test_all_images_failing_stops_and_reports(make_window: WindowFactory) -> Non
 
     assert loaded == URLS  # 1回ずつ試して止まる(無限に繰り返さない)
     assert window._image is None
-    assert window.position_var.get().endswith("(読み込み失敗 3件)")
+    assert window.position_var.get().endswith("(スキップ 3件)")
 
 
 def test_on_close_stops_polling_and_destroys_root(make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch) -> None:
