@@ -795,3 +795,80 @@ def test_jumping_back_to_a_failed_image_retries_it_and_clears_the_record(make_wi
     _wait_until(window, lambda: window._image is not None and window.state.index == 0 and window.state.failed_count == 0)
 
     assert attempts[-1] == URLS[0]
+
+
+# --- キー操作(Space / Esc) ---
+
+
+def test_space_toggles_playback(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_toggle_play()
+    assert window.autoplay.playing
+    assert window.autoplay.direction == 1
+
+    window.on_toggle_play()
+    assert not window.autoplay.playing
+    assert window._play_job is None
+
+
+def test_space_resumes_in_the_last_direction(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.on_play_backward()
+    window.on_stop()
+    window.on_toggle_play()
+
+    assert window.autoplay.playing
+    assert window.autoplay.direction == -1
+
+
+def test_space_with_a_single_image_does_not_start(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS[:1])
+    window.on_toggle_play()
+
+    assert not window.autoplay.playing
+    assert "2枚以上" in window.status_var.get()
+
+
+def test_escape_stops_playback_and_returns_to_the_url_field(make_window: WindowFactory) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    window.url_var.set("https://example.com/page")
+    window.on_play_forward()
+    window.on_escape()
+
+    assert not window.autoplay.playing
+    assert window._play_job is None
+    assert window.url_entry.selection_present()  # 続けて、別のURLを入力できる
+
+
+def test_space_and_escape_are_bound_on_the_window(make_window: WindowFactory) -> None:
+    window, _ = _window_with(make_window, URLS)
+
+    assert window.root.bind("<space>")
+    assert window.root.bind("<Escape>")
+
+
+def test_space_is_ignored_while_typing_in_the_url_field(
+    make_window: WindowFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window, _ = _playing_window(make_window, URLS)
+    monkeypatch.setattr(window.root, "focus_get", lambda: window.url_entry)
+    window._on_key(window.on_toggle_play)
+
+    assert not window.autoplay.playing  # 空白の入力として扱われ、再生は始まらない
+
+
+def test_buttons_do_not_take_keyboard_focus(make_window: WindowFactory) -> None:
+    # フォーカス中のボタンは Space で押されるため、Space(再生/停止)と二重に反応してしまう
+    window, _ = _window_with(make_window, URLS)
+    buttons = (
+        window.search_button,
+        window.web_button,
+        window.back_button,
+        window.position_button,
+        window.next_button,
+        window.play_button,
+        window.play_back_button,
+        window.stop_button,
+    )
+
+    assert all(str(button.cget("takefocus")) in ("0", "False", "false") for button in buttons)
